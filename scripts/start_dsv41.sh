@@ -18,11 +18,12 @@ export KIMI_IP_BOOKS="${KIMI_IP_BOOKS:-6,6,6,6}"
 export KIMI_M_NEURONS="${KIMI_M_NEURONS:-${KIMI_SLOT_M},${KIMI_SLOT_M},${KIMI_SLOT_M},${KIMI_SLOT_M}}"
 export LLAMA_DFLASH_DEV="${LLAMA_DFLASH_DEV:-0}"
 
-MOE_VRAM_MIB="${DSV41_MOE_VRAM_MIB:-50000}"
-CTX_SIZE="${DSV41_CTX:-16384}"
+MOE_VRAM_MIB="${DSV41_MOE_VRAM_MIB:-49000}"
+CTX_SIZE="${DSV41_CTX:-65536}"
 KV_TYPE="${DSV41_KV_TYPE:-f16}"
 CACHE_RAM_MIB="${DSV41_CACHE_RAM_MIB:-2048}"
 PORT="${DSV41_PORT:-8043}"
+ROUTER_PORT="${DSV41_ROUTER_PORT:-8046}"
 TENSOR_SPLIT="${DSV41_TENSOR_SPLIT:-48,52}"
 DRAFT_N_MAX="${DSV41_DRAFT_N_MAX:-5}"
 DRAFT_P_MIN="${DSV41_DRAFT_P_MIN:-0.05}"
@@ -34,6 +35,7 @@ CFG_TMP="/dev/shm/.kimi_mxfp4.cfg.$$.tmp"
 echo "${CFG_LINE}" > "${CFG_TMP}"
 mv -f "${CFG_TMP}" /dev/shm/kimi_mxfp4.cfg
 
+fuser -k "${ROUTER_PORT}/tcp" >/dev/null 2>&1 || true
 fuser -k "${PORT}/tcp" >/dev/null 2>&1 || true
 for _ in $(seq 1 30); do
   USED0="$(nvidia-smi -i 0 --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | tr -d ' ' || echo 0)"
@@ -60,4 +62,9 @@ nohup "${BIN}" \
   --spec-draft-n-max "${DRAFT_N_MAX}" --spec-draft-p-min "${DRAFT_P_MIN}" \
   </dev/null >/mnt/nvme/dsv41-mxfp4/logs/dsv41_server.log 2>&1 &
 SRV_PID=$!
-echo "STARTED DSV41 V21 SRV_PID=$SRV_PID PORT=$PORT (VRAM=${MOE_VRAM_MIB}MiB L2=${KIMI_L2_MIB}MiB PIN=${KIMI_PINNED_MIB}MiB SPLIT=${TENSOR_SPLIT})"
+
+nohup python3 -u /mnt/nvme/dsv41-mxfp4/dsv41_pi_router.py \
+  </dev/null >/mnt/nvme/dsv41-mxfp4/logs/dsv41_pi_router.log 2>&1 &
+RTR_PID=$!
+
+echo "STARTED DSV41 V21 SRV_PID=$SRV_PID RTR_PID=$RTR_PID PORT=$PORT ROUTER=$ROUTER_PORT (CTX=${CTX_SIZE} VRAM=${MOE_VRAM_MIB}MiB L2=${KIMI_L2_MIB}MiB PIN=${KIMI_PINNED_MIB}MiB SPLIT=${TENSOR_SPLIT})"

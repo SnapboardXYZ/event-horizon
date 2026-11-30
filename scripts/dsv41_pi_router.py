@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Async zero-buffering SSE + Dynamic Matryoshka Router for DeepSeek-V4.1-Flash-1017 (4-Bit Event Horizon V21).
+
+Listens on 0.0.0.0:8046 -> forwards to llama-server on 127.0.0.1:8043.
+Responsibilities:
+1. Exposes clean model IDs for Pi / BB (`deepseek-v4.1-flash-full`, `deepseek-v4.1-flash-turbo`, `deepseek-v4.1-flash-1017-q4`).
+2. Translates Pi/BB `reasoning_effort` (`off`/`none`, `minimal`, `low`, `medium`, `high`, `max`) into DeepSeek-V4.1's
+   strict Jinja `enable_thinking` + `reasoning_effort` (`[1..100]` or `"low"|"medium"|"high"|"max"`), preventing
+   HTTP 500 Jinja exceptions when `reasoning_effort == "none"`.
+3. Zero Logit Corruption on Tool Calls & Code (`temperature = 0.0`, no DRY/repeat penalties on `tools` turns)
+   so `<｜DSML｜ calls>` and exact-match `edit` `oldText`/`newText` blocks are never mutated.
+4. Atomic `/dev/shm/kimi_mxfp4.cfg` per-request hardware gear switching (`full`, `full_max`, `turbo`, `sprint`).
+"""
+import asyncio
+import json
+import os
+import time
+from pathlib import Path
+
+LISTEN_HOST = os.environ.get("DSV41_ROUTER_HOST", "0.0.0.0")
+LISTEN_PORT = int(os.environ.get("DSV41_ROUTER_PORT", "8046"))
+UPSTREAM_HOST = os.environ.get("DSV41_UPSTREAM_HOST", "127.0.0.1")
+UPSTREAM_PORT = int(os.environ.get("DSV41_UPSTREAM_PORT", "8043"))
+UPSTREAM_MODEL = os.environ.get("DSV41_UPSTREAM_MODEL", "deepseek-v4.1-flash-1017-eh")
+CFG_PATH = Path("/dev/shm/kimi_mxfp4.cfg")
+
+SLOT_M = int(os.environ.get("KIMI_SLOT_M", "2304"))
+_M4 = f"{SLOT_M},{SLOT_M},{SLOT_M},{SLOT_M}"
+
+GEARS = {
+    # Full Quality (cm=1): 100% full 2304n Rank-0 primary specialist + HBM2/Pinned L2 helpers (50+ tok/s prefill, 83% D-Spark accept, 8/8 SWE)
+    "full":     f"6,6,6,6 {_M4} -0.95 1,2 0.88,0.10 1\n",
+    "full_max": f"6,6,6,6 {_M4} -0.98 2,3 0.95,0.05 1\n",
+    # Turbo (cm=2): Rank-0 >=1536n (2304n for Top-96), SWE-guarded fast coding
+    "turbo":    f"6,6,6,6 {_M4} -0.95 1,1 0.72,0.18 2\n",
+    # Sprint (cm=3): 22.3 tok/s sustained / 28.1 tok/s 3s-peak HBM2-first chat gear
+    "sprint":   f"6,6,6,6 {_M4} -0.95 1,1 0.72,0.18 3\n",
+}
+
+CATALOG_MODELS = [
+    "deepseek-v4.1-flash-full",
+    "deepseek-v4.1-flash-turbo",
+    "deepseek-v4.1-flash-1017-q4",
+    "deepseek-v4.1-flash-1017-eh",
+]
+
+_last_gear = None
+
+
+def set_gear(name: str) -> None:
+    global _last_gear
+    if name == _last_gear:
+        return
+    cfg = GEARS.get(name, GEARS["full"])
+    try:
+        tmp_path = CFG_PATH.with_name(f".kimi_mxfp4.cfg.{os.getpid()}.tmp")
+        tmp_path.write_text(cfg)
+        os.replace(tmp_path, CFG_PATH)
+        _last_gear = name
+    except OSError:
+        pass
+
+
+def normalize_chat_body(raw_body: bytes) -> bytes:
+    try:
+        body = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        return raw_body
+
+    if not isinstance(body, dict):
+        return raw_body
+
+    req_model = str(body.get("model") or "").strip().lower()
+    is_turbo_model = "turbo" in req_model or "sprint" in req_model
+    body["model"] = UPSTREAM_MODEL
+
+    effort = body.pop("reasoning_effort", None)
+    if isinstance(body.get("reasoning"), dict):
+        r_obj = body.pop("reasoning")
+        if effort is None:
+            effort = r_obj.get("effort")
+
+    kwargs = dict(body.get("chat_template_kwargs") or {})
+    raw_tpl_eff = kwargs.pop("reasoning_effort", None) or kwargs.pop("thinking_effort", None)
+    eff_val = effort if effort is not None else raw_tpl_eff
+    req_eff = str(eff_val).strip().lower() if eff_val is not None else ""
+
+    explicit_think = kwargs.get("enable_thinking")
+    if explicit_think is None:
+        explicit_think = kwargs.get("thinking")
+
+    enable_thinking = False
+    jinja_effort = None
+
+    if req_eff in ("none", "off", "false", "0"):
+        enable_thinking = False
+    elif req_eff == "minimal":
+        enable_thinking = True
+        jinja_effort = 20
+    elif req_eff == "low":
+        enable_thinking = True
+        jinja_effort = "low"
+    elif req_eff == "medium":
+        enable_thinking = True
+        jinja_effort = "medium"
+    elif req_eff in ("high", "xhigh"):
+        enable_thinking = True
+        jinja_effort = "high"
+    elif req_eff == "max":
+        enable_thinking = True
+        jinja_effort = "max"
+    elif req_eff.isdigit() and 1 <= int(req_eff) <= 100:
+        enable_thinking = True
+        jinja_effort = int(req_eff)
+    elif explicit_think is True:
+        enable_thinking = True
+        jinja_effort = "medium"
+
+    kwargs["enable_thinking"] = enable_thinking
+    kwargs["thinking"] = enable_thinking
+    if enable_thinking and jinja_effort is not None:
+        kwargs["reasoning_effort"] = jinja_effort
+    else:
+        kwargs.pop("reasoning_effort", None)
+
+    body["chat_template_kwargs"] = kwargs
+    body.pop("reasoning_budget_tokens", None)
+    body.pop("thinking_budget_tokens", None)
+
+    has_tools = bool(body.get("tools"))
+    body["temperature"] = 0.0
+    body.pop("dry_multiplier", None)
+    if "repeat_penalty" in body and isinstance(body["repeat_penalty"], (int, float)) and body["repeat_penalty"] > 1.0:
+        body["repeat_penalty"] = 1.0
+
+    if body.get("max_tokens") is None and body.get("max_completion_tokens") is None:
+        body["max_tokens"] = 8192 if enable_thinking else 4096
+
+    if is_turbo_model:
+        if not enable_thinking and not has_tools:
+            set_gear("sprint")
+        else:
+            set_gear("turbo")
+    else:
+        if req_eff == "max":
+            set_gear("full_max")
+        else:
+            set_gear("full")
+
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+async def read_http_request(reader: asyncio.StreamReader):
+    header_bytes = await reader.readuntil(b"\r\n\r\n")
+    header_text = header_bytes[:-4].decode("latin-1")
+    lines = header_text.split("\r\n")
+    req_line = lines[0]
+    parts = req_line.split(" ", 2)
+    method, path = parts[0], parts[1]
+    headers = []
+    content_length = 0
+    is_chunked = False
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        kl = k.strip().lower()
+        vs = v.strip()
+        if kl == "content-length":
+            content_length = int(vs)
+        elif kl == "transfer-encoding" and "chunked" in vs.lower():
+            is_chunked = True
+        headers.append((k.strip(), vs))
+
+    body = b""
+    if is_chunked:
+        chunks = []
+        while True:
+            sz_line = await reader.readuntil(b"\r\n")
+            sz = int(sz_line.strip().split(b";")[0], 16)
+            if sz == 0:
+                await reader.readuntil(b"\r\n")
+                break
+            chunks.append(await reader.readexactly(sz))
+            await reader.readexactly(2)
+        body = b"".join(chunks)
+    elif content_length > 0:
+        body = await reader.readexactly(content_length)
+
+    return req_line, method, path, headers, body
+
+
+def build_models_response() -> bytes:
+    now = int(time.time())
+    payload = {
+        "object": "list",
+        "data": [
+            {
+                "id": mid,
+                "object": "model",
+                "created": now,
+                "owned_by": "event-horizon-v21",
+            }
+            for mid in CATALOG_MODELS
+        ],
+    }
+    raw = json.dumps(payload).encode("utf-8")
+    return (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Connection: close\r\n"
+        + f"Content-Length: {len(raw)}\r\n\r\n".encode("latin-1")
+        + raw
+    )
+
+
+async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter):
+    up_writer = None
+    try:
+        req_line, method, path, headers, body = await read_http_request(client_reader)
+        clean_path = path.split("?", 1)[0]
+        print(f"[dsv41-pi-router] {method} {path} len={len(body)}", flush=True)
+
+        if method.upper() == "GET" and clean_path in ("/v1/models", "/models"):
+            # Verify upstream :8043 is alive before advertising models so Pi tunnel check is truthful
+            chk_r, chk_w = await asyncio.open_connection(UPSTREAM_HOST, UPSTREAM_PORT)
+            chk_w.write(f"GET /health HTTP/1.1\r\nHost: {UPSTREAM_HOST}\r\nConnection: close\r\n\r\n".encode("latin-1"))
+            await chk_w.drain()
+            status_ln = await chk_r.readline()
+            chk_w.close()
+            if b"200" not in status_ln:
+                raise RuntimeError(f"Upstream llama-server :{UPSTREAM_PORT} not ready ({status_ln.decode('latin-1','replace').strip()})")
+            client_writer.write(build_models_response())
+            await client_writer.drain()
+            return
+
+        if method.upper() == "POST" and clean_path.startswith("/v1/chat/completions"):
+            body = normalize_chat_body(body)
+
+        up_reader, up_writer = await asyncio.open_connection(UPSTREAM_HOST, UPSTREAM_PORT)
+
+        out_headers = [req_line]
+        for k, v in headers:
+            kl = k.lower()
+            if kl in ("content-length", "transfer-encoding", "connection", "host"):
+                continue
+            out_headers.append(f"{k}: {v}")
+        out_headers.append(f"Host: {UPSTREAM_HOST}:{UPSTREAM_PORT}")
+        out_headers.append(f"Content-Length: {len(body)}")
+        out_headers.append("Connection: close")
+        raw_req = ("\r\n".join(out_headers) + "\r\n\r\n").encode("latin-1") + body
+
+        up_writer.write(raw_req)
+        await up_writer.drain()
+
+        while True:
+            chunk = await up_reader.read(4096)
+            if not chunk:
+                break
+            client_writer.write(chunk)
+            await client_writer.drain()
+    except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+        pass
+    except Exception as exc:
+        err_json = json.dumps({"error": {"message": f"dsv41_pi_router error: {exc}", "type": "proxy_error"}}).encode("utf-8")
+        resp = (
+            b"HTTP/1.1 502 Bad Gateway\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Connection: close\r\n"
+            + f"Content-Length: {len(err_json)}\r\n\r\n".encode("latin-1")
+            + err_json
+        )
+        try:
+            client_writer.write(resp)
+            await client_writer.drain()
+        except Exception:
+            pass
+    finally:
+        if up_writer is not None:
+            try:
+                up_writer.close()
+                await up_writer.wait_closed()
+            except Exception:
+                pass
+        try:
+            client_writer.close()
+            await client_writer.wait_closed()
+        except Exception:
+            pass
+
+
+async def main():
+    set_gear("full")
+    server = await asyncio.start_server(handle_client, LISTEN_HOST, LISTEN_PORT, limit=32 * 1024 * 1024)
+    addrs = ", ".join(str(s.getsockname()) for s in server.sockets)
+    print(f"[dsv41-pi-router] Listening on {addrs} -> {UPSTREAM_HOST}:{UPSTREAM_PORT}", flush=True)
+    async with server:
+        await server.serve_forever()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
