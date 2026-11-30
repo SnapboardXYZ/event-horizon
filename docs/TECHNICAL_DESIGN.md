@@ -1,4 +1,4 @@
-# Event Horizon — Technical Architecture (`V19.1` Golden Baseline)
+# Event Horizon — Technical Architecture (`V19.1` – `V21` Multi-Model Specification)
 
 ## 1. System Objective
 
@@ -88,3 +88,28 @@ Amortizing NVMe + PCIe latency requires verifying multiple tokens per single 92-
 4. **Phase-Aware Sampler (`REASONING_BUDGET_DONE` in `common/sampling.cpp`) & `--cache-ram` Multi-Branch Prefix Cache:**
    - Switches to `chain_post` (`DRY = 0.0`) strictly on `REASONING_BUDGET_DONE` so multi-turn XTML `edit` tool calls (`Gate 1`) preserve exact `oldText`/`newText` identifiers while zero-CoT coding (`REASONING_BUDGET_IDLE`) retains `dry_allowed_length = 8` anti-clone protection.
    - Enables `--cache-ram` multi-branch KV caching (`5.4×` faster divergent branch resume: `119.72 s -> 22.06 s` TTFT).
+
+
+---
+
+## 7. `V21` Multi-Model Generalization & `DeepSeek-V4.1-Flash-1017` (`22.31 tok/s` Sustained / `28.12 tok/s` Peak)
+
+`V21` (`patches/llama-cpp-event-horizon-v21.patch`) generalizes the entire `Event Horizon` stack from fixed `6`-slab (`1,536n`) geometry to arbitrary `1..16`-slab (`256n..4,096n`) `MXFP4` MoEs and ports `DeepSeek-V4.1-Flash-1017` (`748B` total / `32B` active, `40` MoE layers × `384` routed experts, `top_k = 6` + `1` `Q8_0` shared expert + `188.83 GiB` `MXFP8` Engram table + `8.0 GB` `Q8_0` `D-Spark` drafter):
+
+### 7.1 `9`-Slab (`2,304`-Neuron) 4K-Aligned `MXFP4` Geometry (`cuda/libmxfp4_slice_dsv41.cu`)
+- **Lossless Full-Width Repack (`2,304 / 2,304` neurons retained):** Unlike `Kimi-K3.1` (`3,072 → 1,536` offline prune), `DeepSeek-V4.1-Flash-1017` retains **100% of all `2,304` intermediate neurons (`9 × 256` slabs)** on NVMe (`Shards 2..7`, `288.78 GB`), sorted descending by coupled $\|W_{\text{down}}[:,j]\|_2 \cdot \|W_{\text{gate}}[j,:]\|_2$ energy with `down_exps` transposed to `[256, 46080, 384]`.
+- **Exact `4 KiB` Sector Alignment:** Each `[5120, 256]` / `[256, 5120]` slab is `(5120 / 32) × 17 × 256 = 696,320` bytes = **`170 × 4,096` bytes** (`general.alignment = 4096`, `data_start = 4096`), enabling zero-padding `io_uring` `O_DIRECT` DMA at `768n` (`3` slabs), `1,536n` (`6` slabs), or lossless `2,304n` (`9` slabs).
+
+### 7.2 Lossless 33-Byte `MXFP8` (`E8M0 + FP8_E4M3`) Engram Gather (`src/models/deepseek41.cpp`)
+- **Upstream Enum Mismatch Root Cause:** Unsloth's `UD-Q4_K_XL` Shard 8 (`202.76 GB`) stores `per_layer_token_embd.weight` (`[256, 768022850]`, Layers `1` & `23` Engram tables) with `type = 43`, encoded as **33-byte `MXFP8` blocks (`1B E8M0 shared exponent + 32B FP8_E4M3` = `264` bytes/row)**, whereas `llama.cpp` (`8ca5a800`) defines `GGML_TYPE_F8_E4M3 = 43` as unscaled `256` bytes/row — shifting row offsets by `8` bytes/row and inflating Layer 1 `engram_out` RMS by `500×` (`36.24` vs `0.098`).
+- **Zero-RAM `pread` Dequantizer:** `load_arch_tensors` inspects `ml.files[w->idx]->size() >= w->offs + 202,758,032,400`, `dup()`s the Shard 8 descriptor, and `llm_graph_input_dsv41::set_input` reads + losslessly dequantizes only the `16` hashed N-gram rows/token (`4,224` bytes/token) directly into `F32` (`cosine = 0.997244` vs `IQ4_NL`, `0` host RAM residency).
+
+### 7.3 Generalized `768n` (`3`-Slab) Block `L1` + Non-Overlapping `PwItem.s0` Pinned `L2`
+- **VRAM Tier (`--moe-cache-mib 50000`):** With `29.4 GiB/GPU` free after the `40`-layer MLA/HCA backbone + `Q8_0` shared experts (`--tensor-split 48,52`, keeping all HCA layers `20..39` on `CUDA1`), V100 HBM2 holds `7,200` `768n` blocks (`180` blocks/layer):
+  - Ranks `0..31`: Full `2,304n` (`3` blocks = `96` blocks/layer, pinned in HBM2 `L1`).
+  - Ranks `32..95` (`64` experts) + Ranks `184..203` (`20` experts): Core `768n` (`blk 0 = slabs 0..2`, `84` blocks/layer in HBM2 `L1`).
+- **Zero-Overlap Pinned DDR4 `L2` (`42 GiB`, `63,360 / 64,000` slabs):** Adding start-slab offset `s0` to `PwItem` (`s0 = 3` for ranks `32..95`) stores **only `slabs 3..8`** (`24` experts) and **`slabs 3..5`** (`40` experts) alongside **`slabs 0..2`** for ranks `96..183` (`88` experts), eliminating `192` duplicate slabs/layer and covering **`204` non-overlapping specialists/layer** across `L1 + L2`.
+
+### 7.4 `HBM2-First` Cache-Mode Router (`cache_mode = 1, 2, 3`) & `block512` Lookahead Fix
+- **Exact `(l1_blks, ram_blks)` Residency (`has_block_unlocked`):** Computes contiguous `768n` block availability across `HBM2 L1 | Pinned L2` per layer under a single mutex acquisition, and fixes cross-layer `submit_cross_layer_async` to check `L1 | L2` block residency instead of re-reading `Top-32` / `s0 = 3` experts off NVMe (`la_reap = 0 slabs` wasted).
+- **`cache_mode = 1..3` Tiering (`22.31 tok/s` Sustained / `28.12 tok/s` 3s-Peak in `cm=3`):** `cm=1` keeps all Rank-0 specialists at lossless `2,304n` with zero cold NVMe tail reads; `cm=2` guards Rank-0 at `>= 1,536n` (`2,304n` for `Top-96`) for zero-CoT SWE synthesis; and `cm=3` (`HBM2-First Sprint`) keeps `Top-56` Rank-0 experts at `2,304n` (`69.5%–92.4%` `D-Spark` acceptance via `LLAMA_DFLASH_DEV=0` on `CUDA2` + `--spec-ngram-mod-n-max 16`), runs all `116` `HBM2`-resident helper specialists (`Ranks 1..5`) at **`0` PCIe / `0` NVMe cost**, and skips cold NVMe tail misses (`DENOM_FIX` GPU renormalization) — slashing per-step PCIe DMA from `3,900 MiB` to **`306 MiB`** and NVMe stalls from `1,134 ms` to **`11–28 ms`**.
