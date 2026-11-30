@@ -1,0 +1,93 @@
+=== STARTING V9 ORACLE-HOT + DENOM_FIX(t) + F16 D-SPARK-7 BENCHMARK ===
+
+[V9 Gate 0] Verifying 92-layer XTML `pi` tool-call via :8045...
+[V10 Gate 0] passed=True args={'path': '/etc/hostname'} wall=151.99s srv_decode=1.14 t/s peak_3s=None t/s
+
+[V10 SWE] Running Task 1: TokenBucketLimiter Bug-Fix (8 unit tests, V10 Pure Architecture)...
+  [V9 stream ev=50 t=34.6s (1.45 ev/s)]: ...        self._buckets = {}\n\n    def _evict(self, now
+  [V9 stream ev=100 t=70.0s (1.43 ev/s)]: ...\n        }\n\n    def _refill(self, tokens, last_ts,
+  [V9 stream ev=150 t=108.6s (1.38 ev/s)]: ...), now\n        return min(self.capacity, max(last_ts, float("-
+  [V9 stream ev=200 t=160.1s (1.25 ev/s)]: ..., float]:\n        if not 0 < cost <= self.capacity:\n           
+  [V9 stream ev=250 t=193.4s (1.29 ev/s)]: ..., now])\n        last_ts = min(last_ts, now)\n        tokens
+  [V9 stream ev=300 t=224.6s (1.34 ev/s)]: ...[key] = [tokens - cost, now]\n            return True, 
+  [V9 stream ev=350 t=256.1s (1.37 ev/s)]: ...        return False, wait\n\n    def active_keys(self) -> int:\n
+[V10 SWE] Task 1: 8/8 passed (all=True) | ttft=92.4s | decode=1.37 t/s (srv=1.36, peak_3s=2.23, prefill=5.51) | avg_k=7.2 (L1=2.71 L2=0.83 NVMe_cold=3.66) | accept=68.0% (step=5.34) | nvme=1369.5 MB/s (48.4% util)
+  [V10 PROF] gpu_sync=0.2ms fg_ssd=2186.4ms la_reap=0.0ms(0slabs) memcpy=884.1ms h2d=25.7ms | pin_dma=2123.0MiB stg=8209.0MiB
+
+[V9 SPEED] Running Warm-Module Iterative Edit Speed Probe (Task 1 reset/peek extension)...
+  [V9 stream ev=50 t=35.4s (1.41 ev/s)]: ...        self._buckets = {}\n\n    def _evict(self, now
+  [V9 stream ev=100 t=75.6s (1.32 ev/s)]: ...\n        }\n\n    def _refill(self, tokens, last_ts,
+  [V9 stream ev=150 t=113.3s (1.32 ev/s)]: ...), now\n        return min(self.capacity, max(last_ts, float("-
+  [V9 stream ev=200 t=162.7s (1.23 ev/s)]: ....get(key, [self.capacity, now])\n        last_ts = min(last
+  [V9 stream ev=250 t=206.9s (1.21 ev/s)]: ...: str, cost: float = 1.0) -> tuple[bool
+  [V9 stream ev=300 t=260.6s (1.15 ev/s)]: ... tokens, last_ts = self._bockets.get(key, [self.capacity
+  [V9 stream ev=350 t=302.3s (1.16 ev/s)]: ...] = [tokens - cost, now]\n            return True, 0
+  [V9 stream ev=400 t=348.9s (1.15 ev/s)]: ... return False, wait\n\n    def active_keys(self) -> int:\n       
+  [V9 stream ev=450 t=387.6s (1.16 ev/s)]: ...._evict(now)\n        return self._current_tokens(key, now)\n\n
+[V10 WARM-EDIT SPEED] decode=1.2 t/s (srv=1.2, peak_3s=2.1, ttft=68.32s) | avg_k=7.17 (L1=2.93 L2=0.75 NVMe_cold=3.5) | accept=84.7% (step=7.01) | nvme=1366.1 MB/s (50.0% util)
+  [V10 PROF] gpu_sync=0.2ms fg_ssd=1975.4ms la_reap=0.0ms(0slabs) memcpy=860.4ms h2d=27.5ms | pin_dma=2031.0MiB stg=7609.0MiB
+
+[V9 SWE] Running Task 2: TransactionalKVStore (12 unit tests)...
+  [V9 stream ev=50 t=56.9s (0.88 ev/s)]: ...points: dict[str, list[tuple[str, Any]]] = {}\n
+  [V9 stream ev=100 t=84.9s (1.18 ev/s)]: ...._pending:\n            value = self._pending[key]\n            return None if
+  [V9 stream ev=150 t=110.5s (1.36 ev/s)]: ... not self._active:\n            self._store[key] = value\n           
+  [V9 stream ev=200 t=139.7s (1.43 ev/s)]: ... self._store:\n                return False\n            del self._store[key]\n
+  [V9 stream ev=250 t=166.1s (1.50 ev/s)]: ...[key] is _TOMBSTONE:\n            return False\n        self._
+  [V9 stream ev=300 t=202.1s (1.48 ev/s)]: ...[tuple[str, Any]] = []\n        for key in {*self
+  [V9 stream ev=350 t=229.6s (1.52 ev/s)]: ... if value is _TOMBSTONE:\n                    continue\n                result.append
+  [V9 stream ev=400 t=257.5s (1.55 ev/s)]: ...(self) -> None:\n        if not self._active:\n            self._
+  [V9 stream ev=450 t=303.5s (1.48 ev/s)]: ...        if not self._active:\n            raise RuntimeError\n\n    def _
+  [V9 stream ev=500 t=350.0s (1.43 ev/s)]: ... -> None:\n        self._pending = {}\n        for key, value in
+  [V9 stream ev=550 t=381.7s (1.44 ev/s)]: ...._savepoints:\n            self.rollback_to(name)\n        if name in
+  [V9 stream ev=600 t=423.6s (1.42 ev/s)]: ...snapshot()]\n\n    def rollback_to(self, name: str) -> None
+  [V9 stream ev=650 t=452.7s (1.44 ev/s)]: ... = stack.pop()\n        if stack:\n            self._savepoints[name]
+  [V9 stream ev=700 t=481.4s (1.45 ev/s)]: ... inner in self._savepoint_order[index + 1:]:\n            self
+  [V9 stream ev=750 t=511.5s (1.47 ev/s)]: ...:\n        self._active = False\n        self._pending = {}\n       
+  [V9 stream ev=800 t=554.3s (1.44 ev/s)]: ...._pending.items():\n            if value is _TOMBSTONE:\n                self
+[V9 SWE] Task 2: 11/12 passed (all=False) | ttft=80.85s | decode=1.42 t/s (srv=1.42, peak_3s=2.58, prefill=5.46) | avg_k=7.2 (L1=3.15 L2=0.69 NVMe_cold=3.36) | accept=76.1% (step=5.57) | nvme=1167.0 MB/s (55.4% util)
+  Task 2 fail: AssertionError: 1 != 2
+
+[V9 SWE] Running Task 3: Turn-2 TTL Refactor (10 unit tests, 100% KV Reuse)...
+  [V9 stream ev=50 t=24.5s (2.04 ev/s)]: ... = False\n        self._pending: dict[str, Any] = {}\n
+  [V9 stream ev=100 t=71.2s (1.40 ev/s)]: ...ired(self, key: str) -> bool:\n        return key in self
+  [V9 stream ev=150 t=117.3s (1.28 ev/s)]: ...pending:\n            return False\n        value = self._pending[key]\n       
+  [V9 stream ev=200 t=153.6s (1.30 ev/s)]: ... _ = value\n        return stored is not _TOMBSTONE\n\n   
+  [V9 stream ev=250 t=184.7s (1.35 ev/s)]: ...: str) -> Any | None:\n        if self._active and key
+  [V9 stream ev=300 t=218.8s (1.37 ev/s)]: ...(value) == 2:\n                stored, _ = value\n                if
+  [V9 stream ev=350 t=253.2s (1.38 ev/s)]: ...        return self._store[key]\n\n    def set(self, key: str
+  [V9 stream ev=400 t=282.6s (1.42 ev/s)]: ...            deadline = self.clock() + ttl\n        else:\n            deadline =
+  [V9 stream ev=450 t=311.7s (1.44 ev/s)]: ...            else:\n                self._deadlines.pop(key, None)\n            return
+  [V9 stream ev=500 t=346.4s (1.44 ev/s)]: ... not in self._store or self._expired(key):\n                return False
+  [V9 stream ev=550 t=397.0s (1.39 ev/s)]: ...pending[key]\n            if value is _TOMBSTONE:\n                return False
+  [V9 stream ev=600 t=451.7s (1.33 ev/s)]: ... in self._pending and (key not in self._store or self._
+  [V9 stream ev=650 t=483.0s (1.35 ev/s)]: ... -> list[tuple[str, Any]]:\n        result: list[tuple[str
+  [V9 stream ev=700 t=516.1s (1.36 ev/s)]: ... self._pending:\n                value = self._pending[key]\n                if value
+  [V9 stream ev=750 t=558.3s (1.34 ev/s)]: ...NE:\n                        continue\n                    result.append((key, stored
+  [V9 stream ev=800 t=597.5s (1.34 ev/s)]: ...(result, key=lambda item: item[0])\n\n    def _require_active
+  [V9 stream ev=850 t=628.9s (1.35 ev/s)]: ...._pending.items())\n\n    def _restore_snapshot(self, snapshot: list[t
+  [V9 stream ev=900 t=658.3s (1.37 ev/s)]: ...(self, name: str) -> None:\n        self._require_active()\n
+  [V9 stream ev=950 t=712.0s (1.33 ev/s)]: ...        self._savepoint_order.append(name)\n        self._savepoints[name
+  [V9 stream ev=1000 t=752.6s (1.33 ev/s)]: ...points:\n            raise KeyError(name)\n        stack = self._savepoints
+  [V9 stream ev=1050 t=788.6s (1.33 ev/s)]: ...        self._restore_snapshot(snapshot)\n        index = self._savepoint_order
+  [V9 stream ev=1100 t=827.1s (1.33 ev/s)]: ... self._savepoint_order[:index + 1]\n\n    def _finish
+  [V9 stream ev=1150 t=861.5s (1.33 ev/s)]: ... def _apply_pending(self) -> None:\n        for key, value in
+  [V9 stream ev=1200 t=896.8s (1.34 ev/s)]: ...\n            if isinstance(value, tuple) and len(value) == 2
+  [V9 stream ev=1250 t=936.1s (1.34 ev/s)]: ...)\n                    continue\n            self._store[key] = value[0]\n
+  [V9 stream ev=1300 t=969.3s (1.34 ev/s)]: ...    def _prune_pending(self) -> None:\n        for key in
+  [V9 stream ev=1350 t=1004.7s (1.34 ev/s)]: ...(value) != 2:\n                continue\n            stored, _ = value
+  [V9 stream ev=1400 t=1036.8s (1.35 ev/s)]: ... self._apply_pending()\n\n    def _commit(self) -> None:\n       
+  [V9 stream ev=1450 t=1085.6s (1.34 ev/s)]: ...finish_transaction()\n\n    def _commit_no_active(self) -> None:\n       
+  [V9 stream ev=1500 t=1126.6s (1.33 ev/s)]: ...    def _abort_public(self) -> None:\n        self._abort()\n\n
+  [V9 stream ev=1550 t=1152.8s (1.34 ev/s)]: ...(self) -> None:\n        self._commit()\n\n    def _abort_final
+  [V9 stream ev=1600 t=1194.9s (1.34 ev/s)]: ...        self._abort()\n\n    def _commit_end(self) -> None:\n
+  [V9 stream ev=1650 t=1226.5s (1.35 ev/s)]: ...    def _abort_last(self) -> None:\n        self._abort()\n\n
+  [V9 stream ev=1700 t=1262.6s (1.35 ev/s)]: ...(self) -> None:\n        self._commit()\n\n    def _abort_over
+  [V9 stream ev=1750 t=1294.6s (1.35 ev/s)]: ...        self._abort()\n\n    def _commit_gone(self) -> None
+  [V9 stream ev=1800 t=1329.3s (1.35 ev/s)]: ...commit()\n\n    def _abort_fin(self) -> None:\n        self._
+[V9 SWE] Task 3: 6/10 passed (all=False) | ttft=271.22s | decode=1.35 t/s (srv=1.35, peak_3s=2.67, prefill=4.68, kv_sim=0.753) | avg_k=7.37 (L1=3.31 L2=0.74 NVMe_cold=3.33) | accept=78.3% (step=6.03) | nvme=1328.8 MB/s (50.4% util)
+  Task 3 fail: AttributeError: 'TransactionalKVStore' object has no attribute 'purge_expired'
+  Task 3 fail: AttributeError: 'TransactionalKVStore' object has no attribute 'begin'
+  Task 3 fail: AttributeError: 'TransactionalKVStore' object has no attribute 'begin'
+  Task 3 fail: AttributeError: 'TransactionalKVStore' object has no attribute 'begin'
+
+=== V9 ZERO-COT SWE BENCHMARK COMPLETE: 25/30 (83.3%) ===
