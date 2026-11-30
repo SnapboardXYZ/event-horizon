@@ -34,16 +34,17 @@ except Exception as ex:
     print("MCT parse note:", ex)
 
 out_path = "/mnt/nvme/kimi31/matryoshka-a/ranked_l2_plan.txt"
-# V13.1 Lossless 1536/1024/512 Tier-Aligned Hierarchy + 38.12 GiB Zero-Copy Pinned DDR4 L2:
-# - Ranks 0..15  (16/layer, 1536n): Seeded into V100 HBM2 L1 at boot (0 extra SSD reads) + backed in Zero-Copy Pinned DDR4!
-# - Ranks 0..31  (32/layer, 1536n): Zero-Copy Pinned DDR4 1536n (32*6*3*92 = 52,992 slabs)
-# - Ranks 32..67 (36/layer, 1024n): Zero-Copy Pinned + Hugepage 1024n (36*4*3*92 = 39,744 slabs -> 83,968 pinned!)
-# - Ranks 68..93 (26/layer,  512n): Hugepage DDR4 512n (26*2*3*92 = 14,352 slabs -> 107,088 / 107,563!)
+# V20 True Exclusive L1/L2 Partitioning + 46 GiB 100% Zero-Copy Pinned DDR4 L2:
+# - Ranks 0..15  (16/layer, 1536n): Permanently pinned in V100 HBM2 L1 (0 duplicate L2 slabs!)
+# - Ranks 16..37 (22/layer,  512n): Extra hot 512n helpers seeded into V100 HBM2 L1 (38 specialists/layer in HBM2!)
+# - Ranks 16..35 (20/layer, 1536n): Zero-Copy Pinned DDR4 L2 at 6 slabs (33,120 slabs)
+# - Ranks 36..61 (26/layer, 1024n): Zero-Copy Pinned DDR4 L2 at 4 slabs (28,704 slabs)
+# - Ranks 62..145 (84/layer, 512n): Zero-Copy Pinned DDR4 L2 at 2 slabs (fills up to 98,957 total pinned slabs -> 129 gap-free specialists/layer!)
 N_HBM_TOT  = 16
-N_L2_6     = 20   # Ranks 0..19 at 6 slabs (1536n, 33,120 Zero-Copy Pinned slabs!)
-N_L2_3     = 26   # Ranks 20..45 at 4 slabs (1024n, 28,704 Zero-Copy Pinned slabs!)
-N_L2_2     = 82   # Ranks 46..127 at 2 slabs (512n, 45,264 slabs -> 83,904 Pinned + 23,184 Hugepage = 107,088!)
-N_TOT      = N_L2_6 + N_L2_3 + N_L2_2  # 128 gap-free 1536/1024/512 specialists/layer!
+N_L2_6     = 20   # Exclusive L2 ranks 0..19 (global 16..35) at 6 slabs (1536n, 33,120 Zero-Copy Pinned slabs)
+N_L2_3     = 26   # Exclusive L2 ranks 20..45 (global 36..61) at 4 slabs (1024n, 28,704 Zero-Copy Pinned slabs)
+N_L2_2     = 100  # Exclusive L2 ranks 46..129 (global 62..145) at 2 slabs (512n, fills all 98,957 Zero-Copy Pinned slabs!)
+N_TOT      = N_L2_6 + N_L2_3 + N_L2_2  # 146 specialists/layer emitted (16 HBM2 + up to 130 Exclusive L2)
 
 with open(out_path, "w") as out:
     for il in range(1, 93):

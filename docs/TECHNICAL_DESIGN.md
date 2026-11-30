@@ -73,14 +73,18 @@ Amortizing NVMe + PCIe latency requires verifying multiple tokens per single 92-
 
 ---
 
-## 6. Phase-2 Lossless Speedup Roadmap (`0%` Quality Change)
+## 6. `V20` Implemented Upgrades (`patches/llama-cpp-event-horizon-v20.patch`)
 
-With `V19.1` locked as the verified baseline, `92`-layer step time (`~3.0 s` for `5.5–7.0` tokens) breaks down into:
-- `fg_ssd` (`O_DIRECT` NVMe reads): `1,700–2,200 ms` (`~60%`)
-- `memcpy` (CPU `io_uring` bounce → pinned staging): `700–900 ms` (`~25%`)
-- `92`-layer Dual-V100 compute: `~380 ms` (`~12%`)
-- `RTX 3060` `D-Spark` + `H2D` Zero-Copy DMA: `~10–15 ms` (`<1%`)
+`V20` implements both mechanical bandwidth reductions on top of the `V19.1` baseline without altering active expert selection or `MXFP4` weights:
 
-Two purely mechanical, bit-identical upgrades remain on this exact hardware:
-1. **Dense Slab-Addressed / Dual-Width (`1536n` + `512n`) V100 `L1` (`+45%–70%` tok/s):** Current V100 `L1` allocates uniform `1,536n` (`8.55 MiB`) slots (`986` slots/GPU = `21` experts/layer), leaving `4` of `6` slabs empty whenever a `512n` (`2.85 MiB`) helper occupies an `L1` slot (`~8–9 GiB` stranded VRAM). Addressing V100 `L1` at `256`-neuron slab granularity packs `~48–52` specialists/layer in HBM2.
-2. **`cudaHostRegister` Zero-Bounce `O_DIRECT` (`+20%–28%` tok/s, `-650..800 ms/step`):** Registering `4096`-aligned `stage_base` directly with `cudaHostRegister` lets NVMe `O_DIRECT` DMA `487,424`-byte slabs straight into PCIe-pinned staging without the `fg_uring.bounce → stage_base` CPU `memcpy`.
+1. **`512`-Neuron (`2`-Slab) Block-Addressed V100 `L1` (`KIMI_BLOCK512_L1=1`):**
+   - Splits `moe_cache` HBM2 banks into `512`-neuron (`2`-slab = `974,848`-byte/projection) virtual blocks (`ve = b * 896 + e`, `[3, 896]` `GGML_TYPE_I32` `slot_map`, transposed on GPU into `[n_expert_used, n_tokens, 3]`).
+   - Enforces `pinned_l1` in `moe_cache_lru::candidate()` so Top-`16` `1,536n` specialists per layer stay permanently locked in V100 HBM2 across prompt-prefill bursts, seeds `22` extra `512n` helpers per layer (`6,440` HBM2 blocks = `38` specialists/layer), and skips inactive `b = 1, 2` blocks across `up`, `gate`, and `down`.
+2. **True Exclusive `L1`/`L2` Partitioning + `100%` Zero-Copy Pinned `L2` + 2-Hit Doorkeeper:**
+   - Removes all `12.31 GiB` (`26,496` slabs) of duplicate Top-`16` specialists from host `L2`, shifting `L2` exclusively to ranks `16..145`.
+   - Allocates the entire `42.0–45.6 GiB` `L2` pool via `cudaMallocHost` (`0` unpinned `mmap` slabs) with per-slab direct `cudaMemcpyAsync` (`3.8–6.2 GiB/step` `pin_dma`) and a 2-hit TinyLFU doorkeeper (`ex_freq >= 2`) so one-off cold NVMe misses never evict pre-warmed Oracle `L2` slots.
+3. **Zero-Bounce `io_uring` `O_DIRECT` Into Pinned Staging (`dst_override`):**
+   - DMAs `4096`-aligned `O_DIRECT` NVMe reads straight from SSD into `cudaMallocHost` `stage_base` (`actual_src = dst_override + (foff & 4095)`), cutting CPU `memcpy` from `700–900 ms/step` down to `98–218 ms/step` (`16–40 ms/tok`, `-75%..-88%`) and lifting `:8045` sustained decode up to `2.10 tok/s` (`3.22 tok/s` 3s-peak) and prompt prefill up to `6.36 tok/s`.
+4. **Phase-Aware Sampler (`REASONING_BUDGET_DONE` in `common/sampling.cpp`) & `--cache-ram` Multi-Branch Prefix Cache:**
+   - Switches to `chain_post` (`DRY = 0.0`) strictly on `REASONING_BUDGET_DONE` so multi-turn XTML `edit` tool calls (`Gate 1`) preserve exact `oldText`/`newText` identifiers while zero-CoT coding (`REASONING_BUDGET_IDLE`) retains `dry_allowed_length = 8` anti-clone protection.
+   - Enables `--cache-ram` multi-branch KV caching (`5.4×` faster divergent branch resume: `119.72 s -> 22.06 s` TTFT).
