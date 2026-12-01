@@ -54,7 +54,7 @@ nohup "${BIN}" \
   -ot '\.ffn_(up|down|gate)_exps\.weight$=CPU,^token_embd\.weight$=CPU,^per_layer_token_embd\.weight$=CPU' \
   --moe-cache-mib "${MOE_VRAM_MIB}" --moe-cache-cpu-share 0.0 \
   --no-op-offload -ngl all --fit off --load-mode mmap --no-repack --no-warmup \
-  --offline --no-webui --perf --reasoning-format deepseek --no-reasoning-preserve \
+  --offline --no-webui --perf --reasoning-format deepseek --reasoning-preserve \
   --reasoning-budget "${REASONING_BUDGET}" \
   --reasoning-budget-message $'\nOkay, I have enough context—executing now.\n' \
   -np 1 -c "${CTX_SIZE}" -ctk "${KV_TYPE}" -ctv "${KV_TYPE}" --cache-ram "${CACHE_RAM_MIB}" \

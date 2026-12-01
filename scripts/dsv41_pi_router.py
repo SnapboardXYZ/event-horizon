@@ -32,10 +32,9 @@ GEARS = {
     # Full Quality (cm=1): Progressive 2304n HBM2 + Top-56 2304n + active-expert router weight renormalization (rho=1.0)
     "full":     f"6,6,6,6 {_M4} 1.0 1,2 0.84,0.12 1\n",
     "full_max": f"6,6,6,6 {_M4} 1.0 1,2 0.84,0.12 1\n",
-    # Turbo (cm=2): HBM2 + Pinned L2 full slabs (~16-24+ tok/s)
+    # Turbo / Sprint (cm=2): HBM2 + Pinned L2 full slabs + Rank-0 >=1536n (~18-24+ tok/s)
     "turbo":    f"6,6,6,6 {_M4} 1.0 1,1 0.72,0.18 2\n",
-    # Sprint (cm=3): HBM2-first zero-SSD prefill/decode gear for fast compaction/summaries
-    "sprint":   f"6,6,6,6 {_M4} 1.0 1,1 0.72,0.18 3\n",
+    "sprint":   f"6,6,6,6 {_M4} 1.0 1,1 0.72,0.18 2\n",
 }
 
 CATALOG_MODELS = [
@@ -75,9 +74,26 @@ THINK_BUDGET_TOOLS_CAP = 1024
 LIVE_SSE_LOG = Path("/dev/shm/dsv41_last_sse.log")
 
 
+_CORRUPT_THINK_RE = re.compile(
+    r"([A-Za-z0-9])-\1-\1|([A-Za-z])\2{6,}|got corrupted AGAIN|stuck in a loop where my tool calls"
+)
+
+
+def _tool_sig(assistant_msg: dict) -> str:
+    tcs = assistant_msg.get("tool_calls")
+    if not isinstance(tcs, list) or not tcs:
+        return ""
+    parts = []
+    for tc in tcs:
+        fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+        parts.append(f"{fn.get('name', '')}:{fn.get('arguments', '')}")
+    return "|".join(parts)
+
+
 def sanitize_messages(messages: list) -> None:
-    """Strip historical reasoning_content (matching --no-reasoning-preserve) so <think> stutters never
-    few-shot poison future turns, while preserving every real tool call and error result intact."""
+    """Preserve clean interleaved reasoning_content (required by DeepSeek-V4.1's Jinja template so tool
+    continuations keep thinking and hit 100% prefix KV cache), scrub only pre-fix corrupted/empty <think>
+    blocks, and annotate repeated identical tail tool calls so greedy decode can never loop."""
     for msg in messages:
         if not isinstance(msg, dict):
             continue
@@ -90,11 +106,36 @@ def sanitize_messages(messages: list) -> None:
         has_content = bool(content.strip()) if isinstance(content, str) else bool(content)
         tcs = msg.get("tool_calls")
         has_tools = bool(tcs)
-        # Clear historical reasoning_content so past <think> traces never bloat context or echo-loop
-        if "reasoning_content" in msg:
-            msg["reasoning_content"] = ""
+        rc = msg.get("reasoning_content")
+        rc_str = rc if isinstance(rc, str) else ""
+        if has_tools and (not rc_str.strip() or _CORRUPT_THINK_RE.search(rc_str)):
+            fn0 = ((tcs[0].get("function") or {}).get("name") or "tool") if isinstance(tcs[0], dict) else "tool"
+            msg["reasoning_content"] = f"Proceeding with {fn0} call for the next verification step."
+        elif not has_tools and _CORRUPT_THINK_RE.search(rc_str):
+            msg["reasoning_content"] = "Synthesizing findings from the collected files."
         if not has_content and not has_tools:
             msg["content"] = "(Step interrupted before tool call.)"
+
+    # 2-strike identical tail tool-call guard
+    if (
+        len(messages) >= 4
+        and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool"
+        and isinstance(messages[-2], dict) and messages[-2].get("role") == "assistant"
+        and isinstance(messages[-3], dict) and messages[-3].get("role") == "tool"
+        and isinstance(messages[-4], dict) and messages[-4].get("role") == "assistant"
+    ):
+        sig1 = _tool_sig(messages[-4])
+        sig2 = _tool_sig(messages[-2])
+        out1 = str(messages[-3].get("content") or "").strip()
+        out2 = str(messages[-1].get("content") or "").strip()
+        if sig1 and sig1 == sig2 and out1 == out2:
+            note = (
+                "\n[System note: You just executed this exact command twice with identical output. "
+                "Do NOT repeat the same command—inspect a different range/file or write your response.]"
+            )
+            cur_c = str(messages[-1].get("content") or "")
+            if "[System note:" not in cur_c:
+                messages[-1]["content"] = cur_c + note
 
 
 def normalize_chat_body(raw_body: bytes) -> bytes:
@@ -222,11 +263,11 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
             body.pop("reasoning_budget_tokens", None)
             body.pop("reasoning_budget_message", None)
             body.pop("dry_multiplier", None)
-            body["max_tokens"] = min(req_max_toks, 512)
+            body["max_tokens"] = max(req_max_toks, 2560)
             body.pop("max_completion_tokens", None)
 
     if is_compaction:
-        set_gear("sprint")
+        set_gear("turbo")
     elif is_turbo_model:
         if not enable_thinking and not has_tools:
             set_gear("sprint")
@@ -362,7 +403,7 @@ async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyn
         if early_sse:
             # Immediately flush 200 OK + opening role/reasoning delta (<50ms) so Pi/BB marks the turn
             # started immediately and never hits BB's 120s/300s provider_turn_start_deadline during cold prefill.
-            init_delta = {"role": "assistant", "reasoning_content": "\n"} if early_think else {"role": "assistant", "content": ""}
+            init_delta = {"role": "assistant", "reasoning_content": ""} if early_think else {"role": "assistant", "content": ""}
             init_ev = (
                 "data: "
                 + json.dumps({
