@@ -353,7 +353,7 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
             body.pop("dry_multiplier", None)
             body["repeat_penalty"] = 1.0
             body["frequency_penalty"] = 0.0
-            body["max_tokens"] = 3072
+            body["max_tokens"] = 6144
             body.pop("max_completion_tokens", None)
             last_m = body["messages"][-1]
             if isinstance(last_m, dict):
