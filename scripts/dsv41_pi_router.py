@@ -75,12 +75,9 @@ THINK_BUDGET_TOOLS_CAP = 1024
 LIVE_SSE_LOG = Path("/dev/shm/dsv41_last_sse.log")
 
 
-_POISON_RC_RE = re.compile(r"(OOOO|---\s+---|(\-[A-Za-z0-9]{1,4})\2{2,}|( ==){3,})")
-
-
 def sanitize_messages(messages: list) -> None:
-    """Purge stuttered/aborted <think> traces and deduplicate repeated identical tool-call loops in tail history
-    while keeping clean earlier turns untouched so Slot 0's KV cache prefix stays 100% warm."""
+    """Strip historical reasoning_content (matching --no-reasoning-preserve) so <think> stutters never
+    few-shot poison future turns, while preserving every real tool call and error result intact."""
     for msg in messages:
         if not isinstance(msg, dict):
             continue
@@ -89,61 +86,15 @@ def sanitize_messages(messages: list) -> None:
             msg["content"] = re.sub(r"( ==){2,}", " =", msg["content"])
         if role != "assistant":
             continue
-        rc = msg.get("reasoning_content")
         content = msg.get("content")
         has_content = bool(content.strip()) if isinstance(content, str) else bool(content)
         tcs = msg.get("tool_calls")
         has_tools = bool(tcs)
-        if isinstance(tcs, list):
-            for tc in tcs:
-                fn = tc.get("function") if isinstance(tc, dict) else None
-                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
-                    if " == == ==" in fn["arguments"]:
-                        fn["arguments"] = re.sub(r"( ==){2,}", " =", fn["arguments"])
-                    if len(fn["arguments"]) > 8000:
-                        fn["arguments"] = fn["arguments"][:2000]
-        if isinstance(rc, str) and rc:
-            if _POISON_RC_RE.search(rc):
-                # Strip poisoned/stuttered reasoning completely so --reasoning-preserve never few-shot copies it!
-                msg["reasoning_content"] = ""
-                if not has_content and not has_tools:
-                    msg["content"] = "(Step interrupted; continuing with next file.)"
-            elif not has_content and not has_tools and len(rc) > 200:
-                msg["reasoning_content"] = ""
-                msg["content"] = "(Step interrupted; continuing with next file.)"
-            elif len(rc) > 6000:
-                msg["reasoning_content"] = rc[:1500].rstrip() + "\n...[truncated]..."
-
-    # Deduplicate repeated identical tool_calls in the tail (last 20 messages) so the model never loops on one command
-    tail_start = max(0, len(messages) - 22)
-    seen_tc_sigs: set[str] = set()
-    drop_tool_ids: set[str] = set()
-    cleaned_tail = []
-    for msg in messages[tail_start:]:
-        if not isinstance(msg, dict):
-            cleaned_tail.append(msg)
-            continue
-        role = msg.get("role")
-        if role == "assistant" and isinstance(msg.get("tool_calls"), list) and msg["tool_calls"]:
-            tc0 = msg["tool_calls"][0]
-            fn0 = (tc0.get("function") or {}) if isinstance(tc0, dict) else {}
-            sig = f"{fn0.get('name')}:{fn0.get('arguments')}"
-            if sig in seen_tc_sigs:
-                for tc in msg["tool_calls"]:
-                    if isinstance(tc, dict) and tc.get("id"):
-                        drop_tool_ids.add(str(tc["id"]))
-                continue
-            seen_tc_sigs.add(sig)
-        elif role == "tool" and str(msg.get("tool_call_id") or "") in drop_tool_ids:
-            continue
-        elif role == "assistant" and msg.get("content") == "(Step interrupted; continuing with next file.)" and not msg.get("tool_calls"):
-            # Drop empty interrupted marker turns in tail if followed by redundant "Continue" nudges
-            continue
-        elif role == "user" and cleaned_tail and cleaned_tail[-1].get("role") == "user":
-            if str(msg.get("content") or "").strip().lower().startswith("continue"):
-                continue
-        cleaned_tail.append(msg)
-    messages[tail_start:] = cleaned_tail
+        # Clear historical reasoning_content so past <think> traces never bloat context or echo-loop
+        if "reasoning_content" in msg:
+            msg["reasoning_content"] = ""
+        if not has_content and not has_tools:
+            msg["content"] = "(Step interrupted before tool call.)"
 
 
 def normalize_chat_body(raw_body: bytes) -> bytes:
@@ -220,11 +171,6 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
         # (~4s) instead of buffering 50+ back-to-back file reads invisibly for minutes.
         body["parallel_tool_calls"] = False
     body["temperature"] = 0.0
-    # Gentle token-frequency floor stops 1-3 token character permutations (OOOO-O-O) that slip under
-    # dry_allowed_length=4, while 0.06 logit delta is invisible on normal code, JSON, and edits.
-    body["repeat_penalty"] = 1.03
-    body["repeat_last_n"] = 128
-    body["frequency_penalty"] = 0.06
 
     if body.get("max_tokens") is None and body.get("max_completion_tokens") is None:
         body["max_tokens"] = 8192 if enable_thinking else 4096
@@ -240,14 +186,21 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
         max_think = max(192, min(raw_budget, max(req_max_toks - 2048, req_max_toks // 2)))
         body["reasoning_budget_tokens"] = max_think
         body["reasoning_budget_message"] = "\nOkay, I have enough context—executing tool calls now."
-
-    # Use ONLY ["\n"] as dry_sequence_breakers (removing default '"' and ':') so DRY works across
-    # JSON quotes and bash commands instead of resetting every 4 tokens inside tool_calls arguments!
-    body["dry_multiplier"] = 0.85
-    body["dry_base"] = 1.75
-    body["dry_allowed_length"] = 4
-    body["dry_penalty_last_n"] = 1024
-    body["dry_sequence_breakers"] = ["\n"]
+        # KIMI_PHASE_SAMPLER=1 runs DRY + penalties ONLY inside <think> (REASONING_BUDGET_COUNTING) and
+        # switches to 100% pure greedy chain_post (DRY=0, freq=0, repeat=1.0) on </think>, so quotes,
+        # parens, and identifiers inside <｜DSML｜ calls> and code are NEVER mutated!
+        body["dry_multiplier"] = 0.85
+        body["dry_base"] = 1.75
+        body["dry_allowed_length"] = 4
+        body["dry_penalty_last_n"] = 1024
+        body["dry_sequence_breakers"] = ["\n"]
+        body["repeat_penalty"] = 1.03
+        body["repeat_last_n"] = 128
+        body["frequency_penalty"] = 0.06
+    else:
+        body.pop("dry_multiplier", None)
+        body["repeat_penalty"] = 1.0
+        body["frequency_penalty"] = 0.0
 
     # Detect Pi auto-compaction calls (<conversation> / ## Goal with no tools and thinking off):
     # cap output at 768 tokens and run on Sprint gear (22+ tok/s) so compaction finishes well under BB's 120s timeout.

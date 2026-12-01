@@ -16,7 +16,7 @@ export KIMI_PREWARM_L2="${KIMI_PREWARM_L2:-1}"
 export KIMI_L2_PLAN="${KIMI_L2_PLAN:-/mnt/nvme/dsv41-mxfp4/ranked_l2_plan.txt}"
 export KIMI_IP_BOOKS="${KIMI_IP_BOOKS:-6,6,6,6}"
 export KIMI_M_NEURONS="${KIMI_M_NEURONS:-${KIMI_SLOT_M},${KIMI_SLOT_M},${KIMI_SLOT_M},${KIMI_SLOT_M}}"
-export KIMI_PHASE_SAMPLER="${KIMI_PHASE_SAMPLER:-0}"
+export KIMI_PHASE_SAMPLER="${KIMI_PHASE_SAMPLER:-1}"
 export LLAMA_DFLASH_DEV="${LLAMA_DFLASH_DEV:-0}"
 
 MOE_VRAM_MIB="${DSV41_MOE_VRAM_MIB:-49000}"
@@ -60,7 +60,6 @@ nohup "${BIN}" \
   -np 1 -c "${CTX_SIZE}" -ctk "${KV_TYPE}" -ctv "${KV_TYPE}" --cache-ram "${CACHE_RAM_MIB}" \
   -fa on -t 6 -b 2048 -ub 512 \
   --spec-type "${SPEC_TYPE}" \
-  --spec-ngram-mod-n-match 16 --spec-ngram-mod-n-min 4 --spec-ngram-mod-n-max "${NGRAM_MAX}" \
   --spec-draft-model /mnt/nvme/dsv41-mxfp4/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf \
   --spec-draft-device CUDA2 --spec-draft-ngl 999 \
   --spec-draft-n-max "${DRAFT_N_MAX}" --spec-draft-p-min "${DRAFT_P_MIN}" \
