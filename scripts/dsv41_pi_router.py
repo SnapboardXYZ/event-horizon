@@ -149,10 +149,11 @@ def _tool_sig(assistant_msg: dict) -> str:
     return "|".join(parts)
 
 
-def sanitize_messages(messages: list) -> None:
+def sanitize_messages(messages: list) -> bool:
     """Preserve clean interleaved reasoning_content (required by DeepSeek-V4.1's Jinja template so tool
     continuations keep thinking and hit 100% prefix KV cache), scrub only pre-fix corrupted <think>/DRY-stuttered
-    blocks, and annotate repeated identical tail tool calls so greedy decode can never loop."""
+    blocks, and annotate repeated identical tail tool calls so greedy decode can never loop.
+    Returns True if a 2-strike identical tail tool-call loop was detected."""
     for msg in messages:
         if not isinstance(msg, dict):
             continue
@@ -198,6 +199,7 @@ def sanitize_messages(messages: list) -> None:
             )
 
     # 2-strike identical tail tool-call guard (handles both str and content-block arrays)
+    repeated_tail_tool = False
     if (
         len(messages) >= 4
         and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool"
@@ -209,12 +211,15 @@ def sanitize_messages(messages: list) -> None:
         sig2 = _tool_sig(messages[-2])
         out1 = _get_msg_text(messages[-3]).strip()
         out2 = _get_msg_text(messages[-1]).strip()
-        if sig1 and sig1 == sig2 and out1 == out2 and "[System note:" not in out2:
-            _append_msg_text(
-                messages[-1],
-                "\n[System note: You just executed this exact command twice with identical output. "
-                "Do NOT repeat the same command—inspect a different range/file or write your response.]",
-            )
+        if sig1 and sig1 == sig2 and out1 == out2:
+            repeated_tail_tool = True
+            if "[System note:" not in out2:
+                _append_msg_text(
+                    messages[-1],
+                    "\n[System note: You just executed this exact command twice with identical output. "
+                    "Do NOT repeat the same command—inspect a different range/file or write your response.]",
+                )
+    return repeated_tail_tool
 
 
 def normalize_chat_body(raw_body: bytes) -> bytes:
@@ -226,8 +231,9 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
     if not isinstance(body, dict):
         return raw_body
 
+    repeated_tail_tool = False
     if isinstance(body.get("messages"), list):
-        sanitize_messages(body["messages"])
+        repeated_tail_tool = sanitize_messages(body["messages"])
 
     req_model = str(body.get("model") or "").strip().lower()
     is_turbo_model = "turbo" in req_model or "sprint" in req_model
@@ -290,6 +296,17 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
         # Enforce 1 tool call per step in PEG grammar so llama-server closes </｜DSML｜ calls> immediately
         # (~4s) instead of buffering 50+ back-to-back file reads invisibly for minutes.
         body["parallel_tool_calls"] = False
+        # If the model already executed the exact same tail command twice with identical output, disable tools
+        # for this single step (keeping tools in Jinja for 100% KV cache reuse) so it cannot loop a 3rd time.
+        if repeated_tail_tool and len(body.get("messages") or []) >= 6:
+            m_6 = body["messages"][-6]
+            m_5 = body["messages"][-5]
+            if (
+                isinstance(m_6, dict) and m_6.get("role") == "assistant"
+                and isinstance(m_5, dict) and m_5.get("role") == "tool"
+                and _tool_sig(m_6) == _tool_sig(body["messages"][-2])
+            ):
+                body["tool_choice"] = "none"
     body["temperature"] = 0.0
 
     if body.get("max_tokens") is None and body.get("max_completion_tokens") is None:
@@ -305,7 +322,7 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
         # Always reserve >= 2048 tokens (or >= half of smaller max_tokens) for tool calls and visible answer
         max_think = max(192, min(raw_budget, max(req_max_toks - 2048, req_max_toks // 2)))
         body["reasoning_budget_tokens"] = max_think
-        body["reasoning_budget_message"] = "\nOkay, I have enough context—executing tool calls now.\n"
+        body["reasoning_budget_message"] = "\nOkay, I have enough context—proceeding now.\n"
         think_dry = float(os.environ.get("DSV41_THINK_DRY", "0.0"))
         if think_dry > 0.0:
             body["dry_multiplier"] = think_dry
