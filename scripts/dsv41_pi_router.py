@@ -29,10 +29,10 @@ SLOT_M = int(os.environ.get("KIMI_SLOT_M", "2304"))
 _M4 = f"{SLOT_M},{SLOT_M},{SLOT_M},{SLOT_M}"
 
 GEARS = {
-    # Full Quality (cm=2 SWE-Guarded): 2304n Top-56, >=1536n 56..95, 768n L2 96..203, NVMe=0.01/tok (~10-16 tok/s, 100% SWE)
-    "full":     f"6,6,6,6 {_M4} -0.95 1,1 0.80,0.14 2\n",
-    "full_max": f"6,6,6,6 {_M4} -0.95 1,1 0.80,0.14 2\n",
-    # Turbo (cm=2): HBM2 + high-weight Pinned L2 helpers (~18-22+ tok/s)
+    # Full Quality (cm=1): 2304n Top-56, >=1536n Rank-0 primary specialist across all layers, zero L2 NVMe upgrades
+    "full":     f"6,6,6,6 {_M4} -0.95 1,2 0.84,0.12 1\n",
+    "full_max": f"6,6,6,6 {_M4} -0.95 1,2 0.84,0.12 1\n",
+    # Turbo (cm=2): HBM2 + high-weight Pinned L2 helpers (~14-22+ tok/s)
     "turbo":    f"6,6,6,6 {_M4} -0.95 1,1 0.72,0.18 2\n",
     # Sprint (cm=3): 22.3 tok/s sustained / 28.1 tok/s 3s-peak HBM2-first gear
     "sprint":   f"6,6,6,6 {_M4} -0.95 1,1 0.72,0.18 3\n",
@@ -75,8 +75,12 @@ THINK_BUDGET_TOOLS_CAP = 1024
 LIVE_SSE_LOG = Path("/dev/shm/dsv41_last_sse.log")
 
 
+_POISON_RC_RE = re.compile(r"(OOOO|---\s+---|(\-[A-Za-z0-9]{1,4})\2{2,}|( ==){3,})")
+
+
 def sanitize_messages(messages: list) -> None:
-    """Prevent runaway or aborted <think>-only / looped tool-arg turns in session history from poisoning context."""
+    """Purge stuttered/aborted <think> traces and deduplicate repeated identical tool-call loops in tail history
+    while keeping clean earlier turns untouched so Slot 0's KV cache prefix stays 100% warm."""
     for msg in messages:
         if not isinstance(msg, dict):
             continue
@@ -99,11 +103,47 @@ def sanitize_messages(messages: list) -> None:
                     if len(fn["arguments"]) > 8000:
                         fn["arguments"] = fn["arguments"][:2000]
         if isinstance(rc, str) and rc:
-            if not has_content and not has_tools and len(rc) > 400:
-                msg["reasoning_content"] = rc[:1000].rstrip() + "\n...[stopped before tool call]..."
-                msg["content"] = "(Previous step interrupted before tool call; continuing immediately with concise calls.)"
-            elif len(rc) > 8000:
-                msg["reasoning_content"] = rc[:2000].rstrip() + "\n...[truncated extended reasoning trace]..."
+            if _POISON_RC_RE.search(rc):
+                # Strip poisoned/stuttered reasoning completely so --reasoning-preserve never few-shot copies it!
+                msg["reasoning_content"] = ""
+                if not has_content and not has_tools:
+                    msg["content"] = "(Step interrupted; continuing with next file.)"
+            elif not has_content and not has_tools and len(rc) > 200:
+                msg["reasoning_content"] = ""
+                msg["content"] = "(Step interrupted; continuing with next file.)"
+            elif len(rc) > 6000:
+                msg["reasoning_content"] = rc[:1500].rstrip() + "\n...[truncated]..."
+
+    # Deduplicate repeated identical tool_calls in the tail (last 20 messages) so the model never loops on one command
+    tail_start = max(0, len(messages) - 22)
+    seen_tc_sigs: set[str] = set()
+    drop_tool_ids: set[str] = set()
+    cleaned_tail = []
+    for msg in messages[tail_start:]:
+        if not isinstance(msg, dict):
+            cleaned_tail.append(msg)
+            continue
+        role = msg.get("role")
+        if role == "assistant" and isinstance(msg.get("tool_calls"), list) and msg["tool_calls"]:
+            tc0 = msg["tool_calls"][0]
+            fn0 = (tc0.get("function") or {}) if isinstance(tc0, dict) else {}
+            sig = f"{fn0.get('name')}:{fn0.get('arguments')}"
+            if sig in seen_tc_sigs:
+                for tc in msg["tool_calls"]:
+                    if isinstance(tc, dict) and tc.get("id"):
+                        drop_tool_ids.add(str(tc["id"]))
+                continue
+            seen_tc_sigs.add(sig)
+        elif role == "tool" and str(msg.get("tool_call_id") or "") in drop_tool_ids:
+            continue
+        elif role == "assistant" and msg.get("content") == "(Step interrupted; continuing with next file.)" and not msg.get("tool_calls"):
+            # Drop empty interrupted marker turns in tail if followed by redundant "Continue" nudges
+            continue
+        elif role == "user" and cleaned_tail and cleaned_tail[-1].get("role") == "user":
+            if str(msg.get("content") or "").strip().lower().startswith("continue"):
+                continue
+        cleaned_tail.append(msg)
+    messages[tail_start:] = cleaned_tail
 
 
 def normalize_chat_body(raw_body: bytes) -> bytes:

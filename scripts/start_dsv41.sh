@@ -30,7 +30,7 @@ DRAFT_N_MAX="${DSV41_DRAFT_N_MAX:-5}"
 DRAFT_P_MIN="${DSV41_DRAFT_P_MIN:-0.05}"
 NGRAM_MAX="${DSV41_NGRAM_MAX:-8}"
 REASONING_BUDGET="${DSV41_REASONING_BUDGET:-3072}"
-SPEC_TYPE="${DSV41_SPEC_TYPE:-ngram-mod,draft-dspark}"
+SPEC_TYPE="${DSV41_SPEC_TYPE:-draft-dspark}"
 CFG_LINE="${DSV41_CFG_LINE:-6,6,6,6 ${KIMI_M_NEURONS} -0.95 1,1 0.72,0.18 2}"
 
 CFG_TMP="/dev/shm/.kimi_mxfp4.cfg.$$.tmp"
@@ -54,7 +54,7 @@ nohup "${BIN}" \
   -ot '\.ffn_(up|down|gate)_exps\.weight$=CPU,^token_embd\.weight$=CPU,^per_layer_token_embd\.weight$=CPU' \
   --moe-cache-mib "${MOE_VRAM_MIB}" --moe-cache-cpu-share 0.0 \
   --no-op-offload -ngl all --fit off --load-mode mmap --no-repack --no-warmup \
-  --offline --no-webui --perf --reasoning-format deepseek \
+  --offline --no-webui --perf --reasoning-format deepseek --no-reasoning-preserve \
   --reasoning-budget "${REASONING_BUDGET}" \
   --reasoning-budget-message $'\nOkay, I have enough context—executing now.' \
   -np 1 -c "${CTX_SIZE}" -ctk "${KV_TYPE}" -ctv "${KV_TYPE}" --cache-ram "${CACHE_RAM_MIB}" \
