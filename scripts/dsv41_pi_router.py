@@ -189,14 +189,30 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
         body["reasoning_budget_tokens"] = max_think
         body["reasoning_budget_message"] = "\nOkay, I have enough context—executing tool calls now."
 
-    # Keep DRY (allowed_length=3, penalty_last_n=2048) active across BOTH <think> AND <｜DSML｜ calls>
-    # so neither 2-token hyphen stutters (-W-W-W) nor 400-token paragraph loops can occur under greedy decoding.
-    body["dry_multiplier"] = 0.85
+    # Keep DRY (allowed_length=6, penalty_last_n=1024) active across <think> and <｜DSML｜ calls>
+    # so 6+ token loops are broken while 3-5 token filenames (home-service-snapshot-pack) stay untouched.
+    body["dry_multiplier"] = 0.8
     body["dry_base"] = 1.75
-    body["dry_allowed_length"] = 3
-    body["dry_penalty_last_n"] = 2048
+    body["dry_allowed_length"] = 6
+    body["dry_penalty_last_n"] = 1024
 
-    if is_turbo_model:
+    # Detect Pi auto-compaction calls (<conversation> / ## Goal with no tools and thinking off):
+    # cap output at 768 tokens and run on Sprint gear (22+ tok/s) so compaction finishes well under BB's 120s timeout.
+    is_compaction = False
+    if not has_tools and not enable_thinking and isinstance(body.get("messages"), list):
+        tail_txt = " ".join(
+            str(m.get("content") or "")[:600]
+            for m in body["messages"][-2:]
+            if isinstance(m, dict)
+        )
+        if "## Goal" in tail_txt or "<conversation>" in tail_txt or "checkpoint summary" in tail_txt.lower():
+            is_compaction = True
+            body["max_tokens"] = min(req_max_toks, 768)
+            body.pop("max_completion_tokens", None)
+
+    if is_compaction:
+        set_gear("sprint")
+    elif is_turbo_model:
         if not enable_thinking and not has_tools:
             set_gear("sprint")
         else:
