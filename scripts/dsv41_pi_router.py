@@ -28,9 +28,9 @@ SLOT_M = int(os.environ.get("KIMI_SLOT_M", "2304"))
 _M4 = f"{SLOT_M},{SLOT_M},{SLOT_M},{SLOT_M}"
 
 GEARS = {
-    # Full Quality (cm=1): zero-NVMe-upgrade across all 204 L1+L2 specialists (2304n Top-56, 1536n 56..95, 768n 96..203) + 70-85 tok/s prefill
-    "full":     f"6,6,6,6 {_M4} -0.95 1,2 0.82,0.12 1\n",
-    "full_max": f"6,6,6,6 {_M4} -0.95 1,2 0.86,0.10 1\n",
+    # Full Quality (cm=1): zero-NVMe-upgrade across all 204 L1+L2 specialists + near-full 6/6 expert retention
+    "full":     f"6,6,6,6 {_M4} -0.95 1,2 0.94,0.05 1\n",
+    "full_max": f"6,6,6,6 {_M4} -0.95 1,2 0.98,0.02 1\n",
     # Turbo (cm=2): HBM2 + high-weight Pinned L2 helpers (~18-22+ tok/s)
     "turbo":    f"6,6,6,6 {_M4} -0.95 1,1 0.72,0.18 2\n",
     # Sprint (cm=3): 22.3 tok/s sustained / 28.1 tok/s 3s-peak HBM2-first gear
@@ -72,21 +72,26 @@ THINK_BUDGET_BY_EFFORT = {
 
 
 def sanitize_messages(messages: list) -> None:
-    """Prevent runaway or aborted <think>-only turns in session history from poisoning context or priming ngram loops."""
+    """Prevent runaway or aborted <think>-only / looped tool-arg turns in session history from poisoning context."""
     for msg in messages:
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
         rc = msg.get("reasoning_content")
-        if not isinstance(rc, str) or not rc:
-            continue
         content = msg.get("content")
         has_content = bool(content.strip()) if isinstance(content, str) else bool(content)
-        has_tools = bool(msg.get("tool_calls"))
-        if not has_content and not has_tools and len(rc) > 1200:
-            msg["reasoning_content"] = rc[:1200].rstrip() + "\n...[stopped at reasoning budget before tool call]..."
-            msg["content"] = "(Reasoning hit token cap before issuing tool call; continuing immediately.)"
-        elif len(rc) > 8000:
-            msg["reasoning_content"] = rc[:2000].rstrip() + "\n...[truncated extended reasoning trace]..."
+        tcs = msg.get("tool_calls")
+        has_tools = bool(tcs)
+        if isinstance(tcs, list):
+            for tc in tcs:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str) and len(fn["arguments"]) > 8000:
+                    fn["arguments"] = fn["arguments"][:2000]
+        if isinstance(rc, str) and rc:
+            if not has_content and not has_tools and len(rc) > 400:
+                msg["reasoning_content"] = rc[:1000].rstrip() + "\n...[stopped before tool call]..."
+                msg["content"] = "(Previous step interrupted before tool call; continuing immediately with concise calls.)"
+            elif len(rc) > 8000:
+                msg["reasoning_content"] = rc[:2000].rstrip() + "\n...[truncated extended reasoning trace]..."
 
 
 def normalize_chat_body(raw_body: bytes) -> bytes:
@@ -174,14 +179,14 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
         max_think = max(256, min(raw_budget, max(req_max_toks - 2048, req_max_toks // 2)))
         body["reasoning_budget_tokens"] = max_think
         body["reasoning_budget_message"] = "\nOkay, I have enough context—executing now."
-        # KIMI_PHASE_SAMPLER=1 applies DRY ONLY inside <think> (REASONING_BUDGET_COUNTING) and switches
-        # to pure greedy (DRY=0.0) on </think> (REASONING_BUDGET_DONE), protecting DSML tool calls & edits.
-        body["dry_multiplier"] = 0.8
-        body["dry_base"] = 1.75
-        body["dry_allowed_length"] = 4
-        body["dry_penalty_last_n"] = 512
-    else:
-        body.pop("dry_multiplier", None)
+
+    # Keep DRY (allowed_length=5, default \n / " / : breakers) active across BOTH <think> AND <｜DSML｜ calls>
+    # so 4-bit sliced MoE never enters n-gram repetition loops inside buffered DSML tool arguments either,
+    # while leaving normal code/JSON/edit blocks completely untouched (temperature=0.0 greedy).
+    body["dry_multiplier"] = 0.8
+    body["dry_base"] = 1.75
+    body["dry_allowed_length"] = 5
+    body["dry_penalty_last_n"] = 256
 
     if is_turbo_model:
         if not enable_thinking and not has_tools:
