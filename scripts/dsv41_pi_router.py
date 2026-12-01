@@ -62,15 +62,16 @@ def set_gear(name: str) -> None:
 
 
 THINK_BUDGET_BY_EFFORT = {
-    "minimal": 384,
-    "low": 512,
-    "medium": 768,
-    "high": 1024,
+    "minimal": 256,
+    "low": 384,
+    "medium": 640,
+    "high": 896,
     "xhigh": 1024,
     "max": 1280,
 }
 
-THINK_BUDGET_TOOLS_CAP = 640
+THINK_BUDGET_TOOLS_CAP = 384
+LIVE_SSE_LOG = Path("/dev/shm/dsv41_last_sse.log")
 
 
 def sanitize_messages(messages: list) -> None:
@@ -165,6 +166,10 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
     caller_budget = body.pop("reasoning_budget_tokens", None) or body.pop("thinking_budget_tokens", None)
 
     has_tools = bool(body.get("tools"))
+    if has_tools:
+        # Enforce 1 tool call per step in PEG grammar so llama-server closes </｜DSML｜ calls> immediately
+        # (~4s) instead of buffering 50+ back-to-back file reads invisibly for minutes.
+        body["parallel_tool_calls"] = False
     body["temperature"] = 0.0
     if "repeat_penalty" in body and isinstance(body["repeat_penalty"], (int, float)) and body["repeat_penalty"] > 1.0:
         body["repeat_penalty"] = 1.0
@@ -271,6 +276,7 @@ def build_models_response() -> bytes:
 
 async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter):
     up_writer = None
+    sse_fp = None
     try:
         req_line, method, path, headers, body = await read_http_request(client_reader)
         clean_path = path.split("?", 1)[0]
@@ -289,8 +295,14 @@ async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyn
             await client_writer.drain()
             return
 
-        if method.upper() == "POST" and clean_path.startswith("/v1/chat/completions"):
+        is_chat = method.upper() == "POST" and clean_path.startswith("/v1/chat/completions")
+        sse_fp = None
+        if is_chat:
             body = normalize_chat_body(body)
+            try:
+                sse_fp = LIVE_SSE_LOG.open("wb")
+            except OSError:
+                sse_fp = None
 
         up_reader, up_writer = await asyncio.open_connection(UPSTREAM_HOST, UPSTREAM_PORT)
 
@@ -312,6 +324,13 @@ async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyn
             chunk = await up_reader.read(4096)
             if not chunk:
                 break
+            if sse_fp is not None:
+                try:
+                    if sse_fp.tell() < 524288:
+                        sse_fp.write(chunk)
+                        sse_fp.flush()
+                except OSError:
+                    pass
             client_writer.write(chunk)
             await client_writer.drain()
     except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
@@ -331,6 +350,11 @@ async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyn
         except Exception:
             pass
     finally:
+        if sse_fp is not None:
+            try:
+                sse_fp.close()
+            except Exception:
+                pass
         if up_writer is not None:
             try:
                 up_writer.close()
