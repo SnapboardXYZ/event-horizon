@@ -29,13 +29,13 @@ SLOT_M = int(os.environ.get("KIMI_SLOT_M", "2304"))
 _M4 = f"{SLOT_M},{SLOT_M},{SLOT_M},{SLOT_M}"
 
 GEARS = {
-    # Full Quality (cm=1): 2304n Top-56, >=1536n Rank-0 primary specialist across all layers, zero L2 NVMe upgrades
-    "full":     f"6,6,6,6 {_M4} -0.95 1,2 0.84,0.12 1\n",
-    "full_max": f"6,6,6,6 {_M4} -0.95 1,2 0.84,0.12 1\n",
-    # Turbo (cm=2): HBM2 + high-weight Pinned L2 helpers (~14-22+ tok/s)
-    "turbo":    f"6,6,6,6 {_M4} -0.95 1,1 0.72,0.18 2\n",
-    # Sprint (cm=3): 22.3 tok/s sustained / 28.1 tok/s 3s-peak HBM2-first gear
-    "sprint":   f"6,6,6,6 {_M4} -0.95 1,1 0.72,0.18 3\n",
+    # Full Quality (cm=1): Progressive 2304n HBM2 + Top-56 2304n + active-expert router weight renormalization (rho=1.0)
+    "full":     f"6,6,6,6 {_M4} 1.0 1,2 0.84,0.12 1\n",
+    "full_max": f"6,6,6,6 {_M4} 1.0 1,2 0.84,0.12 1\n",
+    # Turbo (cm=2): HBM2 + Pinned L2 full slabs (~16-24+ tok/s)
+    "turbo":    f"6,6,6,6 {_M4} 1.0 1,1 0.72,0.18 2\n",
+    # Sprint (cm=3): HBM2-first zero-SSD prefill/decode gear for fast compaction/summaries
+    "sprint":   f"6,6,6,6 {_M4} 1.0 1,1 0.72,0.18 3\n",
 }
 
 CATALOG_MODELS = [
@@ -185,35 +185,44 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
         # Always reserve >= 2048 tokens (or >= half of smaller max_tokens) for tool calls and visible answer
         max_think = max(192, min(raw_budget, max(req_max_toks - 2048, req_max_toks // 2)))
         body["reasoning_budget_tokens"] = max_think
-        body["reasoning_budget_message"] = "\nOkay, I have enough context—executing tool calls now."
-        # KIMI_PHASE_SAMPLER=1 runs DRY + penalties ONLY inside <think> (REASONING_BUDGET_COUNTING) and
-        # switches to 100% pure greedy chain_post (DRY=0, freq=0, repeat=1.0) on </think>, so quotes,
-        # parens, and identifiers inside <｜DSML｜ calls> and code are NEVER mutated!
-        body["dry_multiplier"] = 0.85
-        body["dry_base"] = 1.75
-        body["dry_allowed_length"] = 4
-        body["dry_penalty_last_n"] = 1024
-        body["dry_sequence_breakers"] = ["\n"]
-        body["repeat_penalty"] = 1.03
-        body["repeat_last_n"] = 128
-        body["frequency_penalty"] = 0.06
+        body["reasoning_budget_message"] = "\nOkay, I have enough context—executing tool calls now.\n"
+        think_dry = float(os.environ.get("DSV41_THINK_DRY", "0.0"))
+        if think_dry > 0.0:
+            body["dry_multiplier"] = think_dry
+            body["dry_base"] = 1.75
+            body["dry_allowed_length"] = 4
+            body["dry_penalty_last_n"] = 1024
+            body["dry_sequence_breakers"] = ["\n"]
+        else:
+            body.pop("dry_multiplier", None)
+        body["repeat_penalty"] = 1.0
+        body["frequency_penalty"] = 0.0
     else:
         body.pop("dry_multiplier", None)
         body["repeat_penalty"] = 1.0
         body["frequency_penalty"] = 0.0
 
-    # Detect Pi auto-compaction calls (<conversation> / ## Goal with no tools and thinking off):
-    # cap output at 768 tokens and run on Sprint gear (22+ tok/s) so compaction finishes well under BB's 120s timeout.
+    # Detect Pi auto-compaction calls (<conversation> / ## Goal with no tools, EVEN if Pi passed reasoning_effort="max"!):
+    # force thinking OFF, cap output at 512 tokens, and run on Sprint gear (CM=3 zero-SSD prefill + 22+ tok/s decode)
+    # so pre-turn compaction finishes in ~20-30s instead of hitting BB's 120s provider_turn_start_timeout.
     is_compaction = False
-    if not has_tools and not enable_thinking and isinstance(body.get("messages"), list):
+    if not has_tools and isinstance(body.get("messages"), list):
         tail_txt = " ".join(
-            str(m.get("content") or "")[:600]
+            str(m.get("content") or "")[:1200]
             for m in body["messages"][-2:]
             if isinstance(m, dict)
         )
-        if "## Goal" in tail_txt or "<conversation>" in tail_txt or "checkpoint summary" in tail_txt.lower():
+        if "## Goal" in tail_txt or "<conversation>" in tail_txt or "checkpoint summary" in tail_txt.lower() or "summarize the conversation" in tail_txt.lower():
             is_compaction = True
-            body["max_tokens"] = min(req_max_toks, 768)
+            enable_thinking = False
+            kwargs["enable_thinking"] = False
+            kwargs["thinking"] = False
+            kwargs.pop("reasoning_effort", None)
+            body["chat_template_kwargs"] = kwargs
+            body.pop("reasoning_budget_tokens", None)
+            body.pop("reasoning_budget_message", None)
+            body.pop("dry_multiplier", None)
+            body["max_tokens"] = min(req_max_toks, 512)
             body.pop("max_completion_tokens", None)
 
     if is_compaction:

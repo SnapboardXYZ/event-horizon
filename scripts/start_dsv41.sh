@@ -8,7 +8,7 @@ export KIMI_SLOT_M="${KIMI_SLOT_M:-2304}"
 export KIMI_BLOCK512_L1="${KIMI_BLOCK512_L1:-1}"
 export KIMI_L2_MIB="${KIMI_L2_MIB:-42000}"
 export KIMI_PINNED_MIB="${KIMI_PINNED_MIB:-42500}"
-export EH_HBM_PIN_1BLK="${EH_HBM_PIN_1BLK:-64}"
+export EH_HBM_PIN_1BLK="${EH_HBM_PIN_1BLK:-0}"
 export EH_HBM_EXTRA_1BLK="${EH_HBM_EXTRA_1BLK:-64}"
 export EH_HBM_TAIL_1BLK="${EH_HBM_TAIL_1BLK:-20}"
 export EH_SKIP_COLD_TAIL_RANK="${EH_SKIP_COLD_TAIL_RANK:-0}"
@@ -31,7 +31,7 @@ DRAFT_P_MIN="${DSV41_DRAFT_P_MIN:-0.05}"
 NGRAM_MAX="${DSV41_NGRAM_MAX:-8}"
 REASONING_BUDGET="${DSV41_REASONING_BUDGET:-3072}"
 SPEC_TYPE="${DSV41_SPEC_TYPE:-draft-dspark}"
-CFG_LINE="${DSV41_CFG_LINE:-6,6,6,6 ${KIMI_M_NEURONS} -0.95 1,1 0.72,0.18 2}"
+CFG_LINE="${DSV41_CFG_LINE:-6,6,6,6 ${KIMI_M_NEURONS} 1.0 1,2 0.84,0.12 1}"
 
 CFG_TMP="/dev/shm/.kimi_mxfp4.cfg.$$.tmp"
 echo "${CFG_LINE}" > "${CFG_TMP}"
@@ -56,7 +56,7 @@ nohup "${BIN}" \
   --no-op-offload -ngl all --fit off --load-mode mmap --no-repack --no-warmup \
   --offline --no-webui --perf --reasoning-format deepseek --no-reasoning-preserve \
   --reasoning-budget "${REASONING_BUDGET}" \
-  --reasoning-budget-message $'\nOkay, I have enough context—executing now.' \
+  --reasoning-budget-message $'\nOkay, I have enough context—executing now.\n' \
   -np 1 -c "${CTX_SIZE}" -ctk "${KV_TYPE}" -ctv "${KV_TYPE}" --cache-ram "${CACHE_RAM_MIB}" \
   -fa on -t 6 -b 2048 -ub 512 \
   --spec-type "${SPEC_TYPE}" \
