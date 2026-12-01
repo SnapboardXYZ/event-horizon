@@ -313,8 +313,16 @@ async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyn
 
         is_chat = method.upper() == "POST" and clean_path.startswith("/v1/chat/completions")
         sse_fp = None
+        early_sse = False
+        early_think = False
         if is_chat:
             body = normalize_chat_body(body)
+            try:
+                parsed_norm = json.loads(body.decode("utf-8"))
+                early_sse = bool(parsed_norm.get("stream"))
+                early_think = bool((parsed_norm.get("chat_template_kwargs") or {}).get("enable_thinking"))
+            except Exception:
+                early_sse = False
             try:
                 sse_fp = LIVE_SSE_LOG.open("wb")
             except OSError:
@@ -335,6 +343,77 @@ async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyn
 
         up_writer.write(raw_req)
         await up_writer.drain()
+
+        if early_sse:
+            # Immediately flush 200 OK + opening role/reasoning delta (<50ms) so Pi/BB marks the turn
+            # started immediately and never hits BB's 120s/300s provider_turn_start_deadline during cold prefill.
+            init_delta = {"role": "assistant", "reasoning_content": "\n"} if early_think else {"role": "assistant", "content": ""}
+            init_ev = (
+                "data: "
+                + json.dumps({
+                    "id": f"chatcmpl-eh-{int(time.time())}",
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": UPSTREAM_MODEL,
+                    "choices": [{"index": 0, "delta": init_delta, "finish_reason": None}],
+                })
+                + "\n\n"
+            ).encode("utf-8")
+            init_hdr = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/event-stream; charset=utf-8\r\n"
+                b"Cache-Control: no-cache\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n"
+                + f"{len(init_ev):x}\r\n".encode("ascii")
+                + init_ev
+                + b"\r\n"
+            )
+            client_writer.write(init_hdr)
+            await client_writer.drain()
+
+            # Wait for upstream response headers, sending SSE comment heartbeats every 15s during cold prefill
+            while True:
+                try:
+                    up_hdr_bytes = await asyncio.wait_for(up_reader.readuntil(b"\r\n\r\n"), timeout=15.0)
+                    break
+                except asyncio.TimeoutError:
+                    hb = b": prefilling\n\n"
+                    client_writer.write(f"{len(hb):x}\r\n".encode("ascii") + hb + b"\r\n")
+                    await client_writer.drain()
+
+            up_hdr_text = up_hdr_bytes.decode("latin-1", errors="replace")
+            up_status_line = up_hdr_text.split("\r\n", 1)[0]
+            up_is_chunked = "transfer-encoding: chunked" in up_hdr_text.lower()
+            if " 200 " not in up_status_line:
+                err_body = await up_reader.read(8192)
+                err_ev = (
+                    "data: "
+                    + json.dumps({"error": {"message": f"Upstream {up_status_line}: {err_body.decode('utf-8','replace')}"}})
+                    + "\n\ndata: [DONE]\n\n"
+                ).encode("utf-8")
+                client_writer.write(f"{len(err_ev):x}\r\n".encode("ascii") + err_ev + b"\r\n0\r\n\r\n")
+                await client_writer.drain()
+                return
+
+            while True:
+                chunk = await up_reader.read(4096)
+                if not chunk:
+                    if not up_is_chunked:
+                        client_writer.write(b"0\r\n\r\n")
+                        await client_writer.drain()
+                    break
+                out_chunk = chunk if up_is_chunked else (f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                if sse_fp is not None:
+                    try:
+                        if sse_fp.tell() < 524288:
+                            sse_fp.write(out_chunk)
+                            sse_fp.flush()
+                    except OSError:
+                        pass
+                client_writer.write(out_chunk)
+                await client_writer.drain()
+            return
 
         while True:
             chunk = await up_reader.read(4096)
