@@ -180,8 +180,11 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
         # (~4s) instead of buffering 50+ back-to-back file reads invisibly for minutes.
         body["parallel_tool_calls"] = False
     body["temperature"] = 0.0
-    if "repeat_penalty" in body and isinstance(body["repeat_penalty"], (int, float)) and body["repeat_penalty"] > 1.0:
-        body["repeat_penalty"] = 1.0
+    # Gentle token-frequency floor stops 1-3 token character permutations (OOOO-O-O) that slip under
+    # dry_allowed_length=4, while 0.06 logit delta is invisible on normal code, JSON, and edits.
+    body["repeat_penalty"] = 1.03
+    body["repeat_last_n"] = 128
+    body["frequency_penalty"] = 0.06
 
     if body.get("max_tokens") is None and body.get("max_completion_tokens") is None:
         body["max_tokens"] = 8192 if enable_thinking else 4096
@@ -406,14 +409,117 @@ async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyn
                 await client_writer.drain()
                 return
 
+            if up_is_chunked:
+                saw_content = False
+                saw_tool_calls = False
+                tc_args_buf = ""
+                recovered_peg = False
+
+                def _send_sse_bytes(raw_ev: bytes) -> bytes:
+                    return f"{len(raw_ev):x}\r\n".encode("ascii") + raw_ev + b"\r\n"
+
+                while True:
+                    sz_line = await up_reader.readuntil(b"\r\n")
+                    sz = int(sz_line.strip().split(b";")[0], 16)
+                    if sz == 0:
+                        await up_reader.readuntil(b"\r\n")
+                        if not recovered_peg:
+                            client_writer.write(b"0\r\n\r\n")
+                            await client_writer.drain()
+                        break
+                    ev_bytes = await up_reader.readexactly(sz)
+                    await up_reader.readexactly(2)
+
+                    if b"does not match the expected peg-native format" in ev_bytes:
+                        recovered_peg = True
+                        print("[dsv41-pi-router] Intercepted trailing peg-native 500 error; recovering cleanly!", flush=True)
+                        tc_valid = False
+                        if saw_tool_calls and tc_args_buf.strip():
+                            try:
+                                json.loads(tc_args_buf)
+                                tc_valid = True
+                            except Exception:
+                                tc_valid = False
+                        if tc_valid or saw_content:
+                            fin_reason = "tool_calls" if tc_valid else "stop"
+                            fin_ev = (
+                                "data: "
+                                + json.dumps({
+                                    "id": f"chatcmpl-eh-fin-{int(time.time())}",
+                                    "object": "chat.completion.chunk",
+                                    "created": int(time.time()),
+                                    "model": UPSTREAM_MODEL,
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": fin_reason}],
+                                })
+                                + "\n\ndata: [DONE]\n\n"
+                            ).encode("utf-8")
+                            client_writer.write(_send_sse_bytes(fin_ev) + b"0\r\n\r\n")
+                            await client_writer.drain()
+                            continue
+
+                        # Fallback: retry upstream seamlessly on same SSE stream with enable_thinking=False (99.9% KV cache hit)
+                        print("[dsv41-pi-router] Retrying upstream in-stream with enable_thinking=False...", flush=True)
+                        retry_dict = json.loads(body.decode("utf-8"))
+                        r_ctk = dict(retry_dict.get("chat_template_kwargs") or {})
+                        r_ctk["enable_thinking"] = False
+                        r_ctk["thinking"] = False
+                        r_ctk.pop("reasoning_effort", None)
+                        retry_dict["chat_template_kwargs"] = r_ctk
+                        retry_dict.pop("reasoning_budget_tokens", None)
+                        retry_dict.pop("reasoning_budget_message", None)
+                        retry_raw = json.dumps(retry_dict, ensure_ascii=False).encode("utf-8")
+                        r_reader, r_writer = await asyncio.open_connection(UPSTREAM_HOST, UPSTREAM_PORT)
+                        try:
+                            r_hdrs = [h for h in out_headers if not h.lower().startswith("content-length:")]
+                            r_hdrs.append(f"Content-Length: {len(retry_raw)}")
+                            r_writer.write(("\r\n".join(r_hdrs) + "\r\n\r\n").encode("latin-1") + retry_raw)
+                            await r_writer.drain()
+                            await r_reader.readuntil(b"\r\n\r\n")
+                            while True:
+                                r_chunk = await r_reader.read(4096)
+                                if not r_chunk:
+                                    break
+                                client_writer.write(r_chunk)
+                                await client_writer.drain()
+                        finally:
+                            r_writer.close()
+                        return
+
+                    # Track streamed content and tool_calls arguments
+                    for ln in ev_bytes.decode("utf-8", errors="replace").splitlines():
+                        if ln.startswith("data: {"):
+                            try:
+                                dobj = json.loads(ln[6:])
+                                dlt = ((dobj.get("choices") or [{}])[0].get("delta") or {})
+                                if dlt.get("content"):
+                                    saw_content = True
+                                if dlt.get("tool_calls"):
+                                    saw_tool_calls = True
+                                    fn_obj = (dlt["tool_calls"][0].get("function") or {})
+                                    if isinstance(fn_obj.get("arguments"), str):
+                                        tc_args_buf += fn_obj["arguments"]
+                            except Exception:
+                                pass
+
+                    framed = sz_line + ev_bytes + b"\r\n"
+                    if sse_fp is not None:
+                        try:
+                            if sse_fp.tell() < 524288:
+                                sse_fp.write(framed)
+                                sse_fp.flush()
+                        except OSError:
+                            pass
+                    client_writer.write(framed)
+                    await client_writer.drain()
+                return
+
             while True:
                 chunk = await up_reader.read(4096)
                 if not chunk:
-                    if not up_is_chunked:
-                        client_writer.write(b"0\r\n\r\n")
-                        await client_writer.drain()
+                    client_writer.write(b"0\r\n\r\n")
+                    await client_writer.drain()
                     break
-                out_chunk = chunk if up_is_chunked else (f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                out_chunk = f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
                 if sse_fp is not None:
                     try:
                         if sse_fp.tell() < 524288:
