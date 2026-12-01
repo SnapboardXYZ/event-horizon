@@ -56,7 +56,7 @@ nohup "${BIN}" \
   --no-op-offload -ngl all --fit off --load-mode mmap --no-repack --no-warmup \
   --offline --no-webui --perf --reasoning-format deepseek --reasoning-preserve \
   --reasoning-budget "${REASONING_BUDGET}" \
-  --reasoning-budget-message $'\nOkay, I have enough context—executing now.\n' \
+  --reasoning-budget-message $'\nOkay, I have enough context—proceeding now.\n' \
   -np 1 -c "${CTX_SIZE}" -ctk "${KV_TYPE}" -ctv "${KV_TYPE}" --cache-ram "${CACHE_RAM_MIB}" \
   -fa on -t 6 -b 2048 -ub 512 \
   --spec-type "${SPEC_TYPE}" \
