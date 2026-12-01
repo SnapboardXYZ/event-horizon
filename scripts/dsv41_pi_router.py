@@ -350,18 +350,38 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
             body["chat_template_kwargs"] = kwargs
             body.pop("reasoning_budget_tokens", None)
             body.pop("reasoning_budget_message", None)
-            body.pop("dry_multiplier", None)
+            # Use dry_allowed_length=12 so short file paths (<=8 tokens) are NEVER penalized while 12+ token prose loops are blocked
+            body["dry_multiplier"] = 0.5
+            body["dry_base"] = 1.75
+            body["dry_allowed_length"] = 12
+            body["dry_penalty_last_n"] = 2048
+            body["dry_sequence_breakers"] = ["\n## "]
             body["repeat_penalty"] = 1.0
             body["frequency_penalty"] = 0.0
-            body["max_tokens"] = 6144
+            body["max_tokens"] = 8192
             body.pop("max_completion_tokens", None)
             last_m = body["messages"][-1]
             if isinstance(last_m, dict):
+                def _compact_prompt_trim(s: str) -> str:
+                    # Strip <read-files>/<modified-files> inside <previous-summary> (Pi re-appends them automatically)
+                    s = re.sub(r"<read-files>[\s\S]*?</read-files>", "", s)
+                    s = re.sub(r"<modified-files>[\s\S]*?</modified-files>", "", s)
+                    s = s.replace(
+                        "- PRESERVE all existing information from the previous summary",
+                        "- CONSOLIDATE and DEDUPLICATE <previous-summary> and <conversation> into ONE concise checkpoint under 850 words total (merge completed items into brief 1-line bullets and omit old split-turn appendices)",
+                    )
+                    s = s.replace(
+                        "[Include previously done items AND newly completed items]",
+                        "[Consolidated 1-line bullets of completed items]",
+                    )
+                    return s
+
+                _transform_msg_text(last_m, _compact_prompt_trim)
                 cur_last = _get_msg_text(last_m)
                 concise_rule = (
-                    "\n\nIMPORTANT: Keep the entire summary concise (under 550 words total). "
-                    "Do NOT list individual filenames inside directories—summarize each directory in 1 short line "
-                    "so all required sections complete cleanly."
+                    "\n\nIMPORTANT: Keep the ENTIRE output strictly under 850 words total (max 8 bullets per section). "
+                    "Do NOT list individual filenames inside directories and do NOT emit <read-files> tags "
+                    "(file lists are attached automatically)—finish every section concisely and stop."
                 )
                 if "Do NOT list individual filenames" not in cur_last:
                     _append_msg_text(last_m, concise_rule)
