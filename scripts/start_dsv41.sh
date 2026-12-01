@@ -16,6 +16,7 @@ export KIMI_PREWARM_L2="${KIMI_PREWARM_L2:-1}"
 export KIMI_L2_PLAN="${KIMI_L2_PLAN:-/mnt/nvme/dsv41-mxfp4/ranked_l2_plan.txt}"
 export KIMI_IP_BOOKS="${KIMI_IP_BOOKS:-6,6,6,6}"
 export KIMI_M_NEURONS="${KIMI_M_NEURONS:-${KIMI_SLOT_M},${KIMI_SLOT_M},${KIMI_SLOT_M},${KIMI_SLOT_M}}"
+export KIMI_PHASE_SAMPLER="${KIMI_PHASE_SAMPLER:-1}"
 export LLAMA_DFLASH_DEV="${LLAMA_DFLASH_DEV:-0}"
 
 MOE_VRAM_MIB="${DSV41_MOE_VRAM_MIB:-49000}"
@@ -27,7 +28,8 @@ ROUTER_PORT="${DSV41_ROUTER_PORT:-8046}"
 TENSOR_SPLIT="${DSV41_TENSOR_SPLIT:-48,52}"
 DRAFT_N_MAX="${DSV41_DRAFT_N_MAX:-5}"
 DRAFT_P_MIN="${DSV41_DRAFT_P_MIN:-0.05}"
-NGRAM_MAX="${DSV41_NGRAM_MAX:-16}"
+NGRAM_MAX="${DSV41_NGRAM_MAX:-8}"
+REASONING_BUDGET="${DSV41_REASONING_BUDGET:-3072}"
 SPEC_TYPE="${DSV41_SPEC_TYPE:-ngram-mod,draft-dspark}"
 CFG_LINE="${DSV41_CFG_LINE:-6,6,6,6 ${KIMI_M_NEURONS} -0.95 1,1 0.72,0.18 2}"
 
@@ -53,6 +55,8 @@ nohup "${BIN}" \
   --moe-cache-mib "${MOE_VRAM_MIB}" --moe-cache-cpu-share 0.0 \
   --no-op-offload -ngl all --fit off --load-mode mmap --no-repack --no-warmup \
   --offline --no-webui --perf --reasoning-format deepseek \
+  --reasoning-budget "${REASONING_BUDGET}" \
+  --reasoning-budget-message $'\nOkay, I have enough context—executing now.' \
   -np 1 -c "${CTX_SIZE}" -ctk "${KV_TYPE}" -ctv "${KV_TYPE}" --cache-ram "${CACHE_RAM_MIB}" \
   -fa on -t 6 -b 2048 -ub 512 \
   --spec-type "${SPEC_TYPE}" \

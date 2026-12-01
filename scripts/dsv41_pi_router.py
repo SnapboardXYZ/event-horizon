@@ -61,6 +61,34 @@ def set_gear(name: str) -> None:
         pass
 
 
+THINK_BUDGET_BY_EFFORT = {
+    "minimal": 768,
+    "low": 1280,
+    "medium": 2048,
+    "high": 3072,
+    "xhigh": 3072,
+    "max": 4096,
+}
+
+
+def sanitize_messages(messages: list) -> None:
+    """Prevent runaway or aborted <think>-only turns in session history from poisoning context or priming ngram loops."""
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        rc = msg.get("reasoning_content")
+        if not isinstance(rc, str) or not rc:
+            continue
+        content = msg.get("content")
+        has_content = bool(content.strip()) if isinstance(content, str) else bool(content)
+        has_tools = bool(msg.get("tool_calls"))
+        if not has_content and not has_tools and len(rc) > 1200:
+            msg["reasoning_content"] = rc[:1200].rstrip() + "\n...[stopped at reasoning budget before tool call]..."
+            msg["content"] = "(Reasoning hit token cap before issuing tool call; continuing immediately.)"
+        elif len(rc) > 8000:
+            msg["reasoning_content"] = rc[:2000].rstrip() + "\n...[truncated extended reasoning trace]..."
+
+
 def normalize_chat_body(raw_body: bytes) -> bytes:
     try:
         body = json.loads(raw_body.decode("utf-8"))
@@ -69,6 +97,9 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
 
     if not isinstance(body, dict):
         return raw_body
+
+    if isinstance(body.get("messages"), list):
+        sanitize_messages(body["messages"])
 
     req_model = str(body.get("model") or "").strip().lower()
     is_turbo_model = "turbo" in req_model or "sprint" in req_model
@@ -124,17 +155,33 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
         kwargs.pop("reasoning_effort", None)
 
     body["chat_template_kwargs"] = kwargs
-    body.pop("reasoning_budget_tokens", None)
-    body.pop("thinking_budget_tokens", None)
+    caller_budget = body.pop("reasoning_budget_tokens", None) or body.pop("thinking_budget_tokens", None)
 
     has_tools = bool(body.get("tools"))
     body["temperature"] = 0.0
-    body.pop("dry_multiplier", None)
     if "repeat_penalty" in body and isinstance(body["repeat_penalty"], (int, float)) and body["repeat_penalty"] > 1.0:
         body["repeat_penalty"] = 1.0
 
     if body.get("max_tokens") is None and body.get("max_completion_tokens") is None:
         body["max_tokens"] = 8192 if enable_thinking else 4096
+
+    req_max_toks = int(body.get("max_completion_tokens") or body.get("max_tokens") or 8192)
+
+    if enable_thinking:
+        default_budget = THINK_BUDGET_BY_EFFORT.get(req_eff, 2560)
+        raw_budget = int(caller_budget) if isinstance(caller_budget, int) and caller_budget > 0 else default_budget
+        # Always reserve >= 2048 tokens (or >= half of smaller max_tokens) for tool calls and visible answer
+        max_think = max(256, min(raw_budget, max(req_max_toks - 2048, req_max_toks // 2)))
+        body["reasoning_budget_tokens"] = max_think
+        body["reasoning_budget_message"] = "\nOkay, I have enough context—executing now."
+        # KIMI_PHASE_SAMPLER=1 applies DRY ONLY inside <think> (REASONING_BUDGET_COUNTING) and switches
+        # to pure greedy (DRY=0.0) on </think> (REASONING_BUDGET_DONE), protecting DSML tool calls & edits.
+        body["dry_multiplier"] = 0.8
+        body["dry_base"] = 1.75
+        body["dry_allowed_length"] = 4
+        body["dry_penalty_last_n"] = 512
+    else:
+        body.pop("dry_multiplier", None)
 
     if is_turbo_model:
         if not enable_thinking and not has_tools:
