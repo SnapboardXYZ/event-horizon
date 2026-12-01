@@ -28,12 +28,12 @@ SLOT_M = int(os.environ.get("KIMI_SLOT_M", "2304"))
 _M4 = f"{SLOT_M},{SLOT_M},{SLOT_M},{SLOT_M}"
 
 GEARS = {
-    # Full Quality (cm=1): 100% full 2304n Rank-0 primary specialist + HBM2/Pinned L2 helpers (50+ tok/s prefill, 83% D-Spark accept, 8/8 SWE)
-    "full":     f"6,6,6,6 {_M4} -0.95 1,2 0.88,0.10 1\n",
-    "full_max": f"6,6,6,6 {_M4} -0.98 2,3 0.95,0.05 1\n",
-    # Turbo (cm=2): Rank-0 >=1536n (2304n for Top-96), SWE-guarded fast coding
+    # Full Quality (cm=1): zero-NVMe-upgrade across all 204 L1+L2 specialists (2304n Top-56, 1536n 56..95, 768n 96..203) + 70-85 tok/s prefill
+    "full":     f"6,6,6,6 {_M4} -0.95 1,2 0.82,0.12 1\n",
+    "full_max": f"6,6,6,6 {_M4} -0.95 1,2 0.86,0.10 1\n",
+    # Turbo (cm=2): HBM2 + high-weight Pinned L2 helpers (~18-22+ tok/s)
     "turbo":    f"6,6,6,6 {_M4} -0.95 1,1 0.72,0.18 2\n",
-    # Sprint (cm=3): 22.3 tok/s sustained / 28.1 tok/s 3s-peak HBM2-first chat gear
+    # Sprint (cm=3): 22.3 tok/s sustained / 28.1 tok/s 3s-peak HBM2-first gear
     "sprint":   f"6,6,6,6 {_M4} -0.95 1,1 0.72,0.18 3\n",
 }
 
@@ -96,19 +96,19 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
         enable_thinking = False
     elif req_eff == "minimal":
         enable_thinking = True
-        jinja_effort = 20
+        jinja_effort = 12
     elif req_eff == "low":
         enable_thinking = True
-        jinja_effort = "low"
+        jinja_effort = 22
     elif req_eff == "medium":
         enable_thinking = True
-        jinja_effort = "medium"
+        jinja_effort = 36
     elif req_eff in ("high", "xhigh"):
         enable_thinking = True
-        jinja_effort = "high"
+        jinja_effort = 50
     elif req_eff == "max":
         enable_thinking = True
-        jinja_effort = "max"
+        jinja_effort = 65
     elif req_eff.isdigit() and 1 <= int(req_eff) <= 100:
         enable_thinking = True
         jinja_effort = int(req_eff)
