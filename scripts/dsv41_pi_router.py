@@ -28,9 +28,9 @@ SLOT_M = int(os.environ.get("KIMI_SLOT_M", "2304"))
 _M4 = f"{SLOT_M},{SLOT_M},{SLOT_M},{SLOT_M}"
 
 GEARS = {
-    # Full Quality (cm=1): zero-NVMe-upgrade across all 204 L1+L2 specialists + near-full 6/6 expert retention
-    "full":     f"6,6,6,6 {_M4} -0.95 1,2 0.94,0.05 1\n",
-    "full_max": f"6,6,6,6 {_M4} -0.95 1,2 0.98,0.02 1\n",
+    # Full Quality (cm=2 SWE-Guarded): 2304n Top-56, >=1536n 56..95, 768n L2 96..203, NVMe=0.01/tok (~10-16 tok/s, 100% SWE)
+    "full":     f"6,6,6,6 {_M4} -0.95 1,1 0.80,0.14 2\n",
+    "full_max": f"6,6,6,6 {_M4} -0.95 1,1 0.80,0.14 2\n",
     # Turbo (cm=2): HBM2 + high-weight Pinned L2 helpers (~18-22+ tok/s)
     "turbo":    f"6,6,6,6 {_M4} -0.95 1,1 0.72,0.18 2\n",
     # Sprint (cm=3): 22.3 tok/s sustained / 28.1 tok/s 3s-peak HBM2-first gear
@@ -62,13 +62,15 @@ def set_gear(name: str) -> None:
 
 
 THINK_BUDGET_BY_EFFORT = {
-    "minimal": 768,
-    "low": 1280,
-    "medium": 2048,
-    "high": 3072,
-    "xhigh": 3072,
-    "max": 4096,
+    "minimal": 384,
+    "low": 512,
+    "medium": 768,
+    "high": 1024,
+    "xhigh": 1024,
+    "max": 1280,
 }
+
+THINK_BUDGET_TOOLS_CAP = 640
 
 
 def sanitize_messages(messages: list) -> None:
@@ -173,20 +175,21 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
     req_max_toks = int(body.get("max_completion_tokens") or body.get("max_tokens") or 8192)
 
     if enable_thinking:
-        default_budget = THINK_BUDGET_BY_EFFORT.get(req_eff, 2560)
+        default_budget = THINK_BUDGET_BY_EFFORT.get(req_eff, 768)
+        if has_tools:
+            default_budget = min(default_budget, THINK_BUDGET_TOOLS_CAP)
         raw_budget = int(caller_budget) if isinstance(caller_budget, int) and caller_budget > 0 else default_budget
         # Always reserve >= 2048 tokens (or >= half of smaller max_tokens) for tool calls and visible answer
-        max_think = max(256, min(raw_budget, max(req_max_toks - 2048, req_max_toks // 2)))
+        max_think = max(192, min(raw_budget, max(req_max_toks - 2048, req_max_toks // 2)))
         body["reasoning_budget_tokens"] = max_think
-        body["reasoning_budget_message"] = "\nOkay, I have enough context—executing now."
+        body["reasoning_budget_message"] = "\nOkay, I have enough context—executing tool calls now."
 
-    # Keep DRY (allowed_length=5, default \n / " / : breakers) active across BOTH <think> AND <｜DSML｜ calls>
-    # so 4-bit sliced MoE never enters n-gram repetition loops inside buffered DSML tool arguments either,
-    # while leaving normal code/JSON/edit blocks completely untouched (temperature=0.0 greedy).
-    body["dry_multiplier"] = 0.8
+    # Keep DRY (allowed_length=3, penalty_last_n=2048) active across BOTH <think> AND <｜DSML｜ calls>
+    # so neither 2-token hyphen stutters (-W-W-W) nor 400-token paragraph loops can occur under greedy decoding.
+    body["dry_multiplier"] = 0.85
     body["dry_base"] = 1.75
-    body["dry_allowed_length"] = 5
-    body["dry_penalty_last_n"] = 256
+    body["dry_allowed_length"] = 3
+    body["dry_penalty_last_n"] = 2048
 
     if is_turbo_model:
         if not enable_thinking and not has_tools:
