@@ -70,7 +70,7 @@ THINK_BUDGET_BY_EFFORT = {
     "max": 1792,
 }
 
-THINK_BUDGET_TOOLS_CAP = 1024
+THINK_BUDGET_TOOLS_CAP = 1536
 LIVE_SSE_LOG = Path("/dev/shm/dsv41_last_sse.log")
 
 
@@ -169,6 +169,20 @@ def sanitize_messages(messages: list) -> None:
         rc_str = rc if isinstance(rc, str) else ""
         if rc_str and _CORRUPT_THINK_RE.search(rc_str):
             msg["reasoning_content"] = ""
+        if has_tools and isinstance(tcs, list):
+            for tc in tcs:
+                fn_obj = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                raw_args = fn_obj.get("arguments")
+                if isinstance(raw_args, str) and "</parameter>" in raw_args:
+                    try:
+                        arg_dict = json.loads(raw_args)
+                        if isinstance(arg_dict, dict):
+                            for ak, av in list(arg_dict.items()):
+                                if isinstance(av, str) and "</parameter>" in av:
+                                    arg_dict[ak] = re.sub(r"</parameter>[\s\S]*$", "", av)
+                            fn_obj["arguments"] = json.dumps(arg_dict, ensure_ascii=False)
+                    except Exception:
+                        pass
         if has_content:
             _transform_msg_text(msg, _scrub_stutters)
         if not has_content and not has_tools:
