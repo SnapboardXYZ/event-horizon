@@ -103,9 +103,9 @@ cmake -B build \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target llama-server -j 16
 
-# Launch DeepSeek-V4.1-Flash-1017 (:8043) — defaults to SWE-guarded cm=2; switch to cm=3 for 22+ tok/s sprint:
+# Launch DeepSeek-V4.1-Flash-1017 (:8043 + :8046 Pi router) — defaults to precision cm=1; switch to cm=2 for turbo/sprint:
 bash scripts/start_dsv41.sh
-echo "6,6,6,6 2304,2304,2304,2304 -0.95 1,1 0.72,0.18 3" > /dev/shm/kimi_mxfp4.cfg
+echo "6,6,6,6 2304,2304,2304,2304 1.0 1,1 0.72,0.18 2" > /dev/shm/kimi_mxfp4.cfg
 
 # Or launch Kimi-K3.1-Pro (:8042 + :8045 XTML router):
 bash scripts/start_v9_pi.sh
