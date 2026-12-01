@@ -77,6 +77,65 @@ LIVE_SSE_LOG = Path("/dev/shm/dsv41_last_sse.log")
 _CORRUPT_THINK_RE = re.compile(
     r"([A-Za-z0-9])-\1-\1|([A-Za-z])\2{6,}|got corrupted AGAIN|stuck in a loop where my tool calls"
 )
+_DRY_HYPHEN_STUTTER_RE = re.compile(r"([A-Za-z]{1,3})-(?:\1-)+([A-Za-z]{2,})")
+_DOUBLE_DOT_VER_RE = re.compile(r"v(\d+)\.(\d+)\.\.(\d+)")
+_UPGRADE_STUTTER_RE = re.compile(r"upgr-(?:gr-)+grade")
+
+
+def _get_msg_text(msg: dict) -> str:
+    c = msg.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "\n".join(
+            str(b.get("text") or "")
+            for b in c
+            if isinstance(b, dict) and b.get("type") == "text"
+        )
+    return ""
+
+
+def _transform_msg_text(msg: dict, fn) -> None:
+    c = msg.get("content")
+    if isinstance(c, str):
+        msg["content"] = fn(c)
+    elif isinstance(c, list):
+        for b in c:
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                b["text"] = fn(b["text"])
+
+
+def _append_msg_text(msg: dict, suffix: str) -> None:
+    c = msg.get("content")
+    if isinstance(c, str):
+        msg["content"] = c + suffix
+    elif isinstance(c, list):
+        for b in reversed(c):
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                b["text"] = b["text"] + suffix
+                return
+        c.append({"type": "text", "text": suffix})
+
+
+def _scrub_stutters(s: str) -> str:
+    if " == == ==" in s:
+        s = re.sub(r"( ==){2,}", " =", s)
+    if "WWEbsite" in s:
+        s = s.replace("C:/WWEbsite F-Fles", "C:/WEbsite Files").replace("C:/WWEbsite Files", "C:/WEbsite Files")
+    if "..0" in s or "..1" in s:
+        s = _DOUBLE_DOT_VER_RE.sub(r"v\1.\2.\3", s)
+    if "h-hvac-" in s:
+        s = s.replace("h-hvac-", "hvac-")
+    if "meta-c-c-" in s:
+        s = re.sub(r"meta-(?:[a-z]{1,2}-){3,}paign", "meta-campaign", s)
+    if "upgr-gr-" in s:
+        s = _UPGRADE_STUTTER_RE.sub("upgrade", s)
+    if "-" in s:
+        s = _DRY_HYPHEN_STUTTER_RE.sub(
+            lambda m: m.group(2) if m.group(2).startswith(m.group(1)) else (m.group(1) + m.group(2)),
+            s,
+        )
+    return s
 
 
 def _tool_sig(assistant_msg: dict) -> str:
@@ -92,31 +151,39 @@ def _tool_sig(assistant_msg: dict) -> str:
 
 def sanitize_messages(messages: list) -> None:
     """Preserve clean interleaved reasoning_content (required by DeepSeek-V4.1's Jinja template so tool
-    continuations keep thinking and hit 100% prefix KV cache), scrub only pre-fix corrupted/empty <think>
+    continuations keep thinking and hit 100% prefix KV cache), scrub only pre-fix corrupted <think>/DRY-stuttered
     blocks, and annotate repeated identical tail tool calls so greedy decode can never loop."""
     for msg in messages:
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
-        if role == "tool" and isinstance(msg.get("content"), str) and " == == ==" in msg["content"]:
-            msg["content"] = re.sub(r"( ==){2,}", " =", msg["content"])
+        if role in ("user", "tool", "system"):
+            _transform_msg_text(msg, _scrub_stutters)
         if role != "assistant":
             continue
         content = msg.get("content")
-        has_content = bool(content.strip()) if isinstance(content, str) else bool(content)
+        has_content = bool(_get_msg_text(msg).strip())
         tcs = msg.get("tool_calls")
         has_tools = bool(tcs)
         rc = msg.get("reasoning_content")
         rc_str = rc if isinstance(rc, str) else ""
-        if has_tools and (not rc_str.strip() or _CORRUPT_THINK_RE.search(rc_str)):
-            fn0 = ((tcs[0].get("function") or {}).get("name") or "tool") if isinstance(tcs[0], dict) else "tool"
-            msg["reasoning_content"] = f"Proceeding with {fn0} call for the next verification step."
-        elif not has_tools and _CORRUPT_THINK_RE.search(rc_str):
-            msg["reasoning_content"] = "Synthesizing findings from the collected files."
+        if rc_str and _CORRUPT_THINK_RE.search(rc_str):
+            msg["reasoning_content"] = ""
+        if has_content:
+            _transform_msg_text(msg, _scrub_stutters)
         if not has_content and not has_tools:
             msg["content"] = "(Step interrupted before tool call.)"
 
-    # 2-strike identical tail tool-call guard
+    # Annotate DSML closing-tag leak if the immediately preceding bash call failed with `</parameter>`
+    if len(messages) >= 2 and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool":
+        last_out = _get_msg_text(messages[-1])
+        if "</parameter>" in last_out and "[System note:" not in last_out:
+            _append_msg_text(
+                messages[-1],
+                "\n[System note: Previous command leaked '</parameter>'. Close parameters strictly with '</｜DSML｜ parameter>' and move on to the next uninspected file.]",
+            )
+
+    # 2-strike identical tail tool-call guard (handles both str and content-block arrays)
     if (
         len(messages) >= 4
         and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool"
@@ -126,16 +193,14 @@ def sanitize_messages(messages: list) -> None:
     ):
         sig1 = _tool_sig(messages[-4])
         sig2 = _tool_sig(messages[-2])
-        out1 = str(messages[-3].get("content") or "").strip()
-        out2 = str(messages[-1].get("content") or "").strip()
-        if sig1 and sig1 == sig2 and out1 == out2:
-            note = (
+        out1 = _get_msg_text(messages[-3]).strip()
+        out2 = _get_msg_text(messages[-1]).strip()
+        if sig1 and sig1 == sig2 and out1 == out2 and "[System note:" not in out2:
+            _append_msg_text(
+                messages[-1],
                 "\n[System note: You just executed this exact command twice with identical output. "
-                "Do NOT repeat the same command—inspect a different range/file or write your response.]"
+                "Do NOT repeat the same command—inspect a different range/file or write your response.]",
             )
-            cur_c = str(messages[-1].get("content") or "")
-            if "[System note:" not in cur_c:
-                messages[-1]["content"] = cur_c + note
 
 
 def normalize_chat_body(raw_body: bytes) -> bytes:
@@ -231,7 +296,7 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
         if think_dry > 0.0:
             body["dry_multiplier"] = think_dry
             body["dry_base"] = 1.75
-            body["dry_allowed_length"] = 4
+            body["dry_allowed_length"] = 5
             body["dry_penalty_last_n"] = 1024
             body["dry_sequence_breakers"] = ["\n"]
         else:
@@ -243,17 +308,26 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
         body["repeat_penalty"] = 1.0
         body["frequency_penalty"] = 0.0
 
-    # Detect Pi auto-compaction calls (<conversation> / ## Goal with no tools, EVEN if Pi passed reasoning_effort="max"!):
-    # force thinking OFF, cap output at 512 tokens, and run on Sprint gear (CM=3 zero-SSD prefill + 22+ tok/s decode)
-    # so pre-turn compaction finishes in ~20-30s instead of hitting BB's 120s provider_turn_start_timeout.
+    # Detect Pi auto-compaction calls (both Pass 1 `<conversation>` / `## Goal` and Pass 2 split-turn `## Original Request`):
+    # force thinking OFF, run on full gear (CM=1 so Rank-0 is never dropped in prefill), keep DRY OFF (0.0) so repeated
+    # file paths are never corrupted at temperature=0.0, and append concise directory summary rule to both str & block-list content.
     is_compaction = False
     if not has_tools and isinstance(body.get("messages"), list):
-        tail_txt = " ".join(
-            str(m.get("content") or "")[:1200]
-            for m in body["messages"][-2:]
-            if isinstance(m, dict)
-        )
-        if "## Goal" in tail_txt or "<conversation>" in tail_txt or "checkpoint summary" in tail_txt.lower() or "summarize the conversation" in tail_txt.lower():
+        probe_parts = []
+        for m in body["messages"][-2:]:
+            if isinstance(m, dict):
+                mt = _get_msg_text(m)
+                probe_parts.append(mt[:1500] + "\n" + mt[-2500:])
+        tail_txt = " ".join(probe_parts)
+        tail_low = tail_txt.lower()
+        if (
+            "## Goal" in tail_txt
+            or "## Original Request" in tail_txt
+            or "<conversation>" in tail_txt
+            or "checkpoint summary" in tail_low
+            or "summarize the conversation" in tail_low
+            or "structured summary" in tail_low
+        ):
             is_compaction = True
             enable_thinking = False
             kwargs["enable_thinking"] = False
@@ -263,11 +337,23 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
             body.pop("reasoning_budget_tokens", None)
             body.pop("reasoning_budget_message", None)
             body.pop("dry_multiplier", None)
-            body["max_tokens"] = max(req_max_toks, 2560)
+            body["repeat_penalty"] = 1.0
+            body["frequency_penalty"] = 0.0
+            body["max_tokens"] = 3072
             body.pop("max_completion_tokens", None)
+            last_m = body["messages"][-1]
+            if isinstance(last_m, dict):
+                cur_last = _get_msg_text(last_m)
+                concise_rule = (
+                    "\n\nIMPORTANT: Keep the entire summary concise (under 550 words total). "
+                    "Do NOT list individual filenames inside directories—summarize each directory in 1 short line "
+                    "so all required sections complete cleanly."
+                )
+                if "Do NOT list individual filenames" not in cur_last:
+                    _append_msg_text(last_m, concise_rule)
 
     if is_compaction:
-        set_gear("turbo")
+        set_gear("full")
     elif is_turbo_model:
         if not enable_thinking and not has_tools:
             set_gear("sprint")
