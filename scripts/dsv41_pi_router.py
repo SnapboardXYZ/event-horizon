@@ -14,6 +14,7 @@ Responsibilities:
 import asyncio
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -62,22 +63,27 @@ def set_gear(name: str) -> None:
 
 
 THINK_BUDGET_BY_EFFORT = {
-    "minimal": 256,
-    "low": 384,
-    "medium": 640,
-    "high": 896,
-    "xhigh": 1024,
-    "max": 1280,
+    "minimal": 384,
+    "low": 640,
+    "medium": 1024,
+    "high": 1280,
+    "xhigh": 1536,
+    "max": 1792,
 }
 
-THINK_BUDGET_TOOLS_CAP = 384
+THINK_BUDGET_TOOLS_CAP = 1024
 LIVE_SSE_LOG = Path("/dev/shm/dsv41_last_sse.log")
 
 
 def sanitize_messages(messages: list) -> None:
     """Prevent runaway or aborted <think>-only / looped tool-arg turns in session history from poisoning context."""
     for msg in messages:
-        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "tool" and isinstance(msg.get("content"), str) and " == == ==" in msg["content"]:
+            msg["content"] = re.sub(r"( ==){2,}", " =", msg["content"])
+        if role != "assistant":
             continue
         rc = msg.get("reasoning_content")
         content = msg.get("content")
@@ -87,8 +93,11 @@ def sanitize_messages(messages: list) -> None:
         if isinstance(tcs, list):
             for tc in tcs:
                 fn = tc.get("function") if isinstance(tc, dict) else None
-                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str) and len(fn["arguments"]) > 8000:
-                    fn["arguments"] = fn["arguments"][:2000]
+                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                    if " == == ==" in fn["arguments"]:
+                        fn["arguments"] = re.sub(r"( ==){2,}", " =", fn["arguments"])
+                    if len(fn["arguments"]) > 8000:
+                        fn["arguments"] = fn["arguments"][:2000]
         if isinstance(rc, str) and rc:
             if not has_content and not has_tools and len(rc) > 400:
                 msg["reasoning_content"] = rc[:1000].rstrip() + "\n...[stopped before tool call]..."
@@ -189,12 +198,13 @@ def normalize_chat_body(raw_body: bytes) -> bytes:
         body["reasoning_budget_tokens"] = max_think
         body["reasoning_budget_message"] = "\nOkay, I have enough context—executing tool calls now."
 
-    # Keep DRY (allowed_length=6, penalty_last_n=1024) active across <think> and <｜DSML｜ calls>
-    # so 6+ token loops are broken while 3-5 token filenames (home-service-snapshot-pack) stay untouched.
-    body["dry_multiplier"] = 0.8
+    # Use ONLY ["\n"] as dry_sequence_breakers (removing default '"' and ':') so DRY works across
+    # JSON quotes and bash commands instead of resetting every 4 tokens inside tool_calls arguments!
+    body["dry_multiplier"] = 0.85
     body["dry_base"] = 1.75
-    body["dry_allowed_length"] = 6
+    body["dry_allowed_length"] = 4
     body["dry_penalty_last_n"] = 1024
+    body["dry_sequence_breakers"] = ["\n"]
 
     # Detect Pi auto-compaction calls (<conversation> / ## Goal with no tools and thinking off):
     # cap output at 768 tokens and run on Sprint gear (22+ tok/s) so compaction finishes well under BB's 120s timeout.
